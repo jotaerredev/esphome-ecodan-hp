@@ -25,8 +25,16 @@ The strategy follows these steps:
     `target_delta_t = dynamic_min_delta_t + (error_factor * (max_delta_t - dynamic_min_delta_t))`
 5.  **Calculate Target Flow**: The final target flow is calculated based on the real-time return temperature.
     `Calculated Flow = return_temp + target_delta_t`
-6.  **Apply Boost (if active)**: The controller checks if the **Predictive Short-Cycle Prevention** is active. If it is, the calculated boost (e.g., +0.5°C) is added to the `Calculated Flow` *before* limits are applied.
-7.  **Apply Limits & Rounding**: The final value is capped by your `minimum_heating_flow_temp` and `maximum_heating_flow_temp` settings. It is then rounded **down** (floored) to the nearest 0.5°C to ensure stable operation.
+6.  **Predictive Boost interaction**: this calculation does **not** add a separate boost term. The short-cycle poll (see *Predictive Short-Cycle Prevention*) raises the flow setpoint on its own, and step 7 applies the identical step limit to the value computed here — both writers therefore land on the same target instead of pulling it in opposite directions.
+7.  **Apply Limits & Rounding**: The value is rounded to the nearest **0.1 °C**, then held close to the water the pump is actually delivering: if the target sits **1.0 °C or more below** the measured feed, it is lifted to `feed − 1.0 °C` in a single correction (a setpoint that far under a running feed stops the compressor), and only then is it clamped to your `minimum_heating_flow_temp` / `maximum_heating_flow_temp`. Cooling mirrors this: a target 1.0 °C or more **above** the feed is pulled down to `feed + 1.0 °C`.
+
+    The 1.0 °C step window is measured on the feed of the circuit the flow setpoint governs: the
+    zone's own feed when the pump reports independent zone temperatures, the heat pump's own feed
+    when it does not. Both are the measured sensors, so a DS18x20 mapped onto the feed role drives
+    the step for the pipe it is strapped to. The consequence of a mapped probe: its offset shifts
+    the whole 1.0 °C window by that amount (a probe reading 1.3 °C below the internal sensor turns
+    a compliant setpoint into a stop), so map a probe only onto the circuit whose setpoint you want
+    protected.
 
 ### Understanding the Profiles (Simulator)
 
@@ -36,16 +44,23 @@ The simulator allows you to change all inputs (Return Temp, Room Temp, etc.) and
 
 ### How to Choose Your Profile
 
-The `Heating System Type` selector gives you six options, letting you choose both your physical system type and its "aggressiveness".
+The **`Heating System Type`** selector gives you six options: three physical
+system types, each in a **default** and a **`*`** variant.
 
-* **UFH (Gentle / Smoothstep):** For standard underfloor heating. Uses the gentle S-curve to maximize stability and prevent overshoot, while still being responsive during heat-up. **This is the recommended default.**
-* **UFH \* (Responsive / Linear):** For UFH systems that feel too slow to respond. Uses the more aggressive `linear` curve.
+- **Default (no `*`) — Smoothstep (Gentle):** an S-curve response that is gentle
+  around small errors (preventing overshoot) and firmer in the mid-range. Best
+  for higher-inertia systems.
+- **`*` variant — Linear (Responsive):** a proportional response that reacts
+  faster. Best for lower-inertia systems or when the default feels too slow.
 
-* **Hybrid (Gentle / Smoothstep):** For mixed systems. Treats the system gently, like UFH, to prevent the fast radiators from causing overshoot.
-* **Hybrid \* (Responsive / Linear):** For mixed systems where you want to prioritize the *fast comfort* of the radiators. This is a more aggressive, responsive setting.
-
-* **Radiators (Gentle / Smoothstep):** For radiator-only systems with high thermal mass (e.g., old cast-iron radiators) where a gentle S-curve approach is still desired.
-* **Radiators \* (Responsive / Linear):** For standard, low-inertia radiators. This profile is the most responsive to changes in temperature.
+| Option (as shown in the UI) | Use for |
+| :--- | :--- |
+| **Underfloor Heating** | Standard underfloor heating. Gentle S-curve for maximum stability. **Recommended default.** |
+| **Underfloor Heating \*** | UFH that feels too slow to respond — the more responsive linear curve. |
+| **Underfloor Heating + Radiators** | Mixed systems, treated gently (like UFH) to stop the fast radiators overshooting. |
+| **Underfloor Heating + Radiators \*** | Mixed systems where you want to prioritise the fast comfort of the radiators. |
+| **Radiators** | Radiator-only systems with high thermal mass (e.g. old cast-iron) where a gentle curve is still wanted. |
+| **Radiators \*** | Standard low-inertia radiators. The most responsive profile. |
 
 ---
 
@@ -71,10 +86,37 @@ This transforms your controller from a reactive system into a predictive one, en
 
 This feature predicts imminent short cycles that can occur when the home's heat demand is lower than the heat pump's minimum power output.
 
-When it detects a high-risk situation (actual flow temperature rising too far (>= 1.5c) above the requested flow), it proactively applies a **+0.5°C boost**. The high-risk condition is controlled by `High Delta Duration` (the minimum high-risk duration before the systems is applying the boost) and `High Delta Threshold` (the temp difference the system should monitor).
+When the requested flow temperature sits too far **under** the water the pump is actually
+delivering, the compressor cuts out shortly afterwards. A dedicated poll (every 30 s, while
+the compressor runs and the system is not in DHW, VC4 or defrost) compares each zone's
+**current** flow setpoint with the feed of the circuit that setpoint governs (the same rule as
+step 7 above: the zone's own feed when the pump reports independent zone temperatures, the heat
+pump's own feed when it does not — mapped DS18x20 probes included):
 
-* **In Auto-Adaptive Mode:** This boost is stored in the `predictive_short_cycle_total_adjusted` variable. The main `auto_adaptive_loop` sees this boost and adds it to its own calculation. The loop is also responsible for resetting the boost to 0 when the risk is gone.
-* **In Standalone Mode:** The boost is applied directly to the flow setpoint and added to the `predictive_short_cycle_total_adjusted` variable. It remains active for the entire compressor cycle and is reset by the `on_compressor_stop` script.
+* **Heating:** if the setpoint is **1.0 °C or more below** the feed, it is raised toward
+  `feed − 1.0 °C` — by **at most 0.5 °C** per adjustment, and only inside your
+  `minimum_heating_flow_temp` / `maximum_heating_flow_temp`.
+* **Cooling:** mirrored — a setpoint 1.0 °C or more **above** the feed is lowered toward
+  `feed + 1.0 °C`.
+
+This is the same rule Auto-Adaptive applies to its own calculation (step 7 above), so the
+two writers always agree on the value; the poll is just the faster of the two — 30 s
+against the Auto-Adaptive `update_interval_minutes`. There are no separate threshold or
+duration settings.
+
+* **In Auto-Adaptive Mode:** the poll runs regardless of the
+  **`Short-Cycle: Predictive Prevention`** switch. Nothing is remembered and nothing is
+  written back afterwards: Auto-Adaptive owns the flow target and recomputes it every
+  update.
+* **In Standalone Mode:** the switch enables the poll. The setpoint in force when the first
+  boost of a run happens is remembered; once the risk has passed the raised value is held
+  for the rest of the run instead of being pulled back mid-run, and the remembered value is
+  restored when the compressor stops, when the zone goes idle, or when the switch is turned
+  off. If ODIN owns the flow setpoint, the remembered value is dropped on the next poll —
+  ODIN commands always win.
+
+The **`Short-Cycle: Predictive Boost Active`** binary sensor reports the boost of the
+standalone mode; in Auto-Adaptive mode there is no boost state to report, so it stays off.
 
 ---
 
@@ -112,7 +154,7 @@ All parameters are adjustable in real-time from the Home Assistant interface.
 | Parameter | Description | Guidance & Default |
 | :--- | :--- | :--- |
 | **`Auto-Adaptive: Control`** | **Enables or disables the entire Auto-Adaptive feature.** When disabled, the system will revert to using the standard fixed flow temperature setpoints. | **Default**: `On` |
-| **`Auto-Adaptive: Heating System Type`** | Tunes the algorithm's behavior and responsiveness. Options marked with `*` are **Linear (Responsive)**. Others are **Quadratic (Gentle)**. | **Default**: `UFH (Gentle / Quadratic)`<br>• **UFH / UFH***: For underfloor heating.<br>• **Hybrid / Hybrid***: For mixed systems.<br>• **Radiators / Radiators***: For radiator-only systems. |
+| **`Auto-Adaptive: Heating System Type`** | Tunes the algorithm's behaviour and responsiveness. Options marked with `*` use the **Linear (Responsive)** curve; the others use the **Smoothstep (Gentle)** curve. | **Default**: `Underfloor Heating`<br>• **Underfloor Heating / \***<br>• **Underfloor Heating + Radiators / \***<br>• **Radiators / \*** |
 | **`Auto-Adaptive: Max. Heating Flow Temperature`**| Sets a hard safety limit for the flow temperature during heating to protect floors. | **Default**: `38.0°C` |
 | **`Auto-Adaptive: Min. Heating Flow Temperature`**| Sets a hard stability limit for the flow temperature. Set this to the lowest stable temperature your heat pump can run at. | **Default**: `25.0°C` |
 | **`Auto-Adaptive: Min. Cooling Flow Temperature`**| Sets a hard safety limit for the flow temperature during cooling to prevent condensation. | **Default**: `18.0°C` |
@@ -148,7 +190,7 @@ Example REST API call to set the feedback temperature to 21.5°C:
 curl -X POST "http://<esp_ip>/number/temperature_feedback_z1/set?value=21.5" -d ""
 curl -X POST "http://<esp_ip>/number/temperature_feedback_z2/set?value=22.0" -d "" # only for 2 zones
 ```
-Example Home Assistent automation:
+Example Home Assistant automation:
 ```yaml
 - id: SyncTemperatureToAdaptiveController
   alias: Sync Room Temp to Auto-Adaptive Controller

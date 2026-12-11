@@ -1,6 +1,7 @@
 #include "asgard_dashboard.h"
 #include "dashboard_html.h"
 #include "setup_html.h"
+#include "vt_test_html.h"
 #include "dashboard_js.h"
 #include "esphome/core/log.h"
 #include "esphome/core/application.h"
@@ -12,9 +13,9 @@
 #include <memory>
 #include <esp_littlefs.h>
 #include <sys/stat.h>
+#include <string>
 #include "esphome/components/ecodan/ecodan.h"
 
-// #include "esp_system.h"
 // #include "esp_heap_caps.h"
 
 namespace esphome {
@@ -22,8 +23,23 @@ namespace asgard_dashboard {
 
 static const char *const TAG = "asgard_dashboard";
 
+static const char *const OW_MAP_KEYS[OW_ROLE_COUNT] = {
+    "ow_map_feed", "ow_map_return", "ow_map_z1", "ow_map_z2",
+    "ow_map_z1_feed", "ow_map_z1_return", "ow_map_z2_feed", "ow_map_z2_return"};
+static const char *const OW_ROLE_KEYS[OW_ROLE_COUNT] = {
+    "ow_role_feed", "ow_role_return", "ow_role_z1", "ow_role_z2",
+    "ow_role_z1_feed", "ow_role_z1_return", "ow_role_z2_feed", "ow_role_z2_return"};
+
+static const char *const OW_SENSOR_KEYS[OW_PROBE_COUNT] = {"ow_sensor_0", "ow_sensor_1", "ow_sensor_2",
+                                                           "ow_sensor_3", "ow_sensor_4", "ow_sensor_5"};
+static const char *const OW_OFFSET_KEYS[OW_PROBE_COUNT] = {"ow_offset_0", "ow_offset_1", "ow_offset_2",
+                                                           "ow_offset_3", "ow_offset_4", "ow_offset_5"};
+static const char *const OW_OFFSET_LIM_KEYS[OW_PROBE_COUNT] = {"ow_offset_0_lim", "ow_offset_1_lim",
+                                                               "ow_offset_2_lim", "ow_offset_3_lim",
+                                                               "ow_offset_4_lim", "ow_offset_5_lim"};
+
 //#define TEST_TS
-const time_t EcodanDashboard::timestamp() const {
+time_t EcodanDashboard::timestamp() const {
 #ifndef TEST_TS
   if (this->ecodan_ != nullptr) {
     auto status = this->ecodan_->get_status();
@@ -51,23 +67,10 @@ void EcodanDashboard::setup() {
   action_lock_ = xSemaphoreCreateMutex();
   snapshot_mutex_ = xSemaphoreCreateMutex();
   history_mutex_ = xSemaphoreCreateMutex();
-  
-  this->odin_lfs_last_write_ms_ = millis();
+
   this->setup_lfs();
 
   if (this->lfs_mounted_) {
-    // ── LFS task (ODIN persistence) ────────────────────────────────────────
-    this->lfs_odin_trigger_ = xSemaphoreCreateBinary();
-    xTaskCreatePinnedToCore(
-      EcodanDashboard::lfs_odin_task_,
-      "lfs_odin",
-      8192,
-      this,
-      1,
-      &this->lfs_odin_task_handle_,
-      1
-    );
-
     // ── LFS task (history persistence) ────────────────────────────────────
     this->lfs_trigger_ = xSemaphoreCreateBinary();
     xTaskCreatePinnedToCore(
@@ -83,17 +86,11 @@ void EcodanDashboard::setup() {
 
   base_->init();
   base_->add_handler(this);
-  this->load_odin_data(-1);
-  // If LFS is not mounted (e.g. wrong partition table), load_odin_data returns immediately
-  // without sizing the vectors or setting odin_data_ready_.
-  if (!this->odin_data_ready_) {
-    this->ensure_odin_vectors_();
-    this->odin_data_ready_ = true;
-  }
 }
 
 void EcodanDashboard::loop() {
   uint32_t now = millis();
+
   if (this->lfs_mounted_) {
     if (now - last_history_time_ >= 60000 || last_history_time_ == 0) {
       last_history_time_ = now;
@@ -106,21 +103,22 @@ void EcodanDashboard::loop() {
     update_snapshot_();
   }
 
-  // ODIN Persistence Trigger (Moved away from NVS)
-  if (this->lfs_mounted_ && this->odin_lfs_dirty_) {
-    const uint32_t LFS_FLUSH_INTERVAL_MS = LFS_FLUSH_COUNT * 60 * 1000;
-    if (this->odin_lfs_last_write_ms_ == 0 || (now - this->odin_lfs_last_write_ms_) >= LFS_FLUSH_INTERVAL_MS) {
-      this->odin_lfs_dirty_ = false;
-      this->odin_lfs_last_write_ms_ = now;
-      
-      this->lfs_show_tab_cache_.store(
-          this->sw_show_solver_tab_ != nullptr && this->sw_show_solver_tab_->state);
-          
-      if (this->lfs_odin_trigger_ != nullptr) {
-        xSemaphoreGive(this->lfs_odin_trigger_);
-      }
+  // A hand-closed contact from /vt-test is a continuous heat demand: release it
+  // on timeout, and immediately when the thermostat takes the zone back.
+  for (int z = 0; z < 2; z++) {
+    if (!vt_forced_[z]) continue;
+    climate::Climate *c = (z == 0) ? virtual_climate_z1_ : virtual_climate_z2_;
+    switch_::Switch *relay = (z == 0) ? sw_relay_z1_ : sw_relay_z2_;
+    const bool takeover = (c != nullptr && c->mode != climate::CLIMATE_MODE_OFF);
+    if (takeover || (int32_t) (vt_force_until_ms_[z] - now) <= 0) {
+      if (relay != nullptr) relay->turn_off();
+      vt_forced_[z] = false;
+      vt_force_until_ms_[z] = 0;
+      ESP_LOGW(TAG, "vt_test: zone %d contact released automatically (%s)", z + 1,
+               takeover ? "thermostat took over" : "timeout");
     }
   }
+
 
   std::vector<DashboardAction> todo;
   
@@ -143,26 +141,36 @@ void EcodanDashboard::loop() {
   }
 }
 
+
 bool EcodanDashboard::canHandle(AsyncWebServerRequest *request) const {
   char url_buf[AsyncWebServerRequest::URL_BUF_SIZE];
   auto url = request->url_to(url_buf);
+  // Query strings must not affect routing: /vt-test?nocheck is still /vt-test.
+  char *url_q_ = strchr(url_buf, '?');
+  if (url_q_ != nullptr) *url_q_ = '\0';
   return (url == "/dashboard" || url == "/dashboard/" ||
+          url == "/setup" ||
+          url == "/vt-test" ||
           url == "/dashboard/setup" ||
           url == "/dashboard/state" || url == "/dashboard/set" ||
-          url == "/dashboard/history" || url == "/dashboard/odin" ||
-          url == "/js/chart.js" || url == "/js/hammer.js" || url == "/js/zoom.js"); 
+          url == "/dashboard/history" || url == "/dashboard/daily" ||
+          url == "/dashboard/odin" ||
+          url == "/js/chart.js" || url == "/js/hammer.js" || url == "/js/zoom.js");
 }
 
 void EcodanDashboard::handleRequest(AsyncWebServerRequest *request) {
   char url_buf[AsyncWebServerRequest::URL_BUF_SIZE];
   auto url = request->url_to(url_buf);
+  char *url_q_ = strchr(url_buf, '?');
+  if (url_q_ != nullptr) *url_q_ = '\0';
   
   if      (url == "/dashboard" || url == "/dashboard/") handle_root_(request);
-  else if (url == "/dashboard/setup")                   handle_setup_(request);
+  else if (url == "/setup" || url == "/dashboard/setup")   handle_setup_(request);
+  else if (url == "/vt-test" || url == "/vt-test/")            handle_vt_test_(request);
   else if (url == "/dashboard/state")                   handle_state_(request);
   else if (url == "/dashboard/set")                     handle_set_(request);
   else if (url == "/dashboard/history")                 handle_history_request_(request);
-  else if (url == "/dashboard/odin")                    handle_odin_request_(request);
+  else if (url == "/dashboard/daily")                 handle_daily_request_(request);
   else if (url == "/js/chart.js" || url == "/js/hammer.js" || url == "/js/zoom.js") {
     handle_js_(request);
   }
@@ -170,6 +178,7 @@ void EcodanDashboard::handleRequest(AsyncWebServerRequest *request) {
     httpd_req_t *req_404 = *request;
     httpd_resp_set_status(req_404, "404 Not Found");
     httpd_resp_set_type(req_404, "text/plain");
+    httpd_resp_set_hdr(req_404, "Connection", "close");
     httpd_resp_send(req_404, "Not found", HTTPD_RESP_USE_STRLEN);
   }
 }
@@ -180,7 +189,8 @@ void EcodanDashboard::send_chunked_(AsyncWebServerRequest *request, const char *
   httpd_resp_set_status(req, "200 OK");
   httpd_resp_set_type(req, content_type);
   httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
-  
+  httpd_resp_set_hdr(req, "Connection", "close");
+
   if (cache_control != nullptr) {
     httpd_resp_set_hdr(req, "Cache-Control", cache_control);
   }
@@ -212,6 +222,10 @@ void EcodanDashboard::handle_setup_(AsyncWebServerRequest *request) {
   send_chunked_(request, "text/html", SETUP_HTML_GZ, SETUP_HTML_GZ_LEN, "no-cache");
 }
 
+void EcodanDashboard::handle_vt_test_(AsyncWebServerRequest *request) {
+  send_chunked_(request, "text/html", VT_TEST_HTML_GZ, VT_TEST_HTML_GZ_LEN, "no-cache");
+}
+
 void EcodanDashboard::handle_js_(AsyncWebServerRequest *request) {
   char url_buf[AsyncWebServerRequest::URL_BUF_SIZE];
   auto url = request->url_to(url_buf);
@@ -232,11 +246,27 @@ void EcodanDashboard::handle_js_(AsyncWebServerRequest *request) {
     httpd_req_t *req_404 = *request;
     httpd_resp_set_status(req_404, "404 Not Found");
     httpd_resp_set_type(req_404, "text/plain");
+    httpd_resp_set_hdr(req_404, "Connection", "close");
     httpd_resp_send(req_404, "File not found", HTTPD_RESP_USE_STRLEN);
     return;
   }
 
   send_chunked_(request, "application/javascript", file_data, file_len, "public, max-age=31536000");
+}
+
+void EcodanDashboard::handleBody(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index,
+                                  size_t total) {
+  if (index == 0) {
+    this->post_body_.clear();
+    this->post_body_oversized_ = total > 1024;
+    if (!this->post_body_oversized_) {
+      this->post_body_.reserve(total);
+    }
+  }
+  if (this->post_body_oversized_) {
+    return;  // still drained by the framework; just don't accumulate it
+  }
+  this->post_body_.append(reinterpret_cast<const char *>(data), len);
 }
 
 void EcodanDashboard::handle_set_(AsyncWebServerRequest *request) {
@@ -245,43 +275,41 @@ void EcodanDashboard::handle_set_(AsyncWebServerRequest *request) {
   if (request->method() != HTTP_POST) {
     httpd_resp_set_status(req, "405 Method Not Allowed");
     httpd_resp_set_type(req, "text/plain");
+    httpd_resp_set_hdr(req, "Connection", "close");
     httpd_resp_send(req, "Method Not Allowed", HTTPD_RESP_USE_STRLEN);
     return;
   }
 
-  size_t content_len = req->content_len;
-  if (content_len == 0 || content_len > 1024) {
+  // The request body was already fully consumed by the framework's
+  // handle_raw_body_() before handleRequest()/handle_set_() ever runs (see
+  // handleBody() above for why) -- there is nothing left to read from `req`
+  // here, so we use the buffer handleBody() filled instead of httpd_req_recv().
+  if (this->post_body_oversized_) {
+    this->post_body_.clear();
+    this->post_body_oversized_ = false;
     httpd_resp_set_status(req, "400 Bad Request");
     httpd_resp_set_type(req, "text/plain");
+    httpd_resp_set_hdr(req, "Connection", "close");
     httpd_resp_send(req, "Bad Request", HTTPD_RESP_USE_STRLEN);
     return;
   }
 
-  // Memory-safe allocation on the heap instead of the stack
-  char *body = (char *)malloc(content_len + 1);
-  if (body == nullptr) {
-    httpd_resp_set_status(req, "500 Internal Server Error");
-    httpd_resp_set_type(req, "text/plain");
-    httpd_resp_send(req, "Out of Memory", HTTPD_RESP_USE_STRLEN);
-    return;
-  }
-  memset(body, 0, content_len + 1);
-
-  int received = httpd_req_recv(req, body, content_len);
-  if (received <= 0) {
-    free(body);
+  if (this->post_body_.empty()) {
     httpd_resp_set_status(req, "400 Bad Request");
     httpd_resp_set_type(req, "text/plain");
-    httpd_resp_send(req, "Read failed", HTTPD_RESP_USE_STRLEN);
+    httpd_resp_set_hdr(req, "Connection", "close");
+    httpd_resp_send(req, "Empty body", HTTPD_RESP_USE_STRLEN);
     return;
   }
-  body[received] = '\0';
 
-  ESP_LOGI(TAG, "Dashboard POST body: %s", body);
+  const std::string body = std::move(this->post_body_);
+  this->post_body_.clear();
+
+  ESP_LOGI(TAG, "Dashboard POST body: %s", body.c_str());
 
   // Restore the original JSON parsing logic for keys and values
   char key[64] = {0};
-  const char *kp = strstr(body, "\"key\":");
+  const char *kp = strstr(body.c_str(), "\"key\":");
   if (kp) {
     kp += 6;
     while (*kp == ' ' || *kp == '"') kp++;
@@ -290,9 +318,9 @@ void EcodanDashboard::handle_set_(AsyncWebServerRequest *request) {
   }
 
   if (strlen(key) == 0) {
-    free(body);
     httpd_resp_set_status(req, "400 Bad Request");
     httpd_resp_set_type(req, "text/plain");
+    httpd_resp_set_hdr(req, "Connection", "close");
     httpd_resp_send(req, "Missing key", HTTPD_RESP_USE_STRLEN);
     return;
   }
@@ -301,7 +329,7 @@ void EcodanDashboard::handle_set_(AsyncWebServerRequest *request) {
   float fval = 0.0f;
   bool is_string = false;
 
-  const char *vp = strstr(body, "\"value\":");
+  const char *vp = strstr(body.c_str(), "\"value\":");
   if (vp) {
     vp += 8;
     while (*vp == ' ') vp++;
@@ -314,9 +342,6 @@ void EcodanDashboard::handle_set_(AsyncWebServerRequest *request) {
       fval = static_cast<float>(atof(vp));
     }
   }
-
-  // Always free heap memory immediately after extracting values
-  free(body);
 
   ESP_LOGI(TAG, "Dashboard set: key=%s value=%s/%.2f", key,
            is_string ? strval : "-", is_string ? 0.0f : fval);
@@ -333,11 +358,13 @@ void EcodanDashboard::handle_set_(AsyncWebServerRequest *request) {
     httpd_resp_set_status(req, "200 OK");
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_set_hdr(req, "Connection", "close");
     httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
   } else {
     ESP_LOGW(TAG, "Failed to acquire action_lock_ in handle_set_ (Timeout)");
     httpd_resp_set_status(req, "503 Service Unavailable");
     httpd_resp_set_type(req, "text/plain");
+    httpd_resp_set_hdr(req, "Connection", "close");
     httpd_resp_send(req, "System busy, try again", HTTPD_RESP_USE_STRLEN);
   }
 }
@@ -348,20 +375,64 @@ void EcodanDashboard::dispatch_set_(const std::string &key, const std::string &s
       if (short_cycle_mitigation_button_ != nullptr) short_cycle_mitigation_button_->press();
       return;
   }
+  if (key == "regular_dhw_button") {
+      if (regular_dhw_button_ != nullptr) regular_dhw_button_->press();
+      return;
+  }
+  if (key == "reboot_button") {
+      if (reboot_button_ != nullptr) reboot_button_->press();
+      return;
+  }
 
   auto doSwitch = [&](switch_::Switch *sw) {
-    if (!sw) { ESP_LOGW(TAG, "Switch not configured"); return; }
+    if (!sw) { ESP_LOGW(TAG, "Switch not configured: key=%s", key.c_str()); return; }
     fval > 0.5f ? sw->turn_on() : sw->turn_off();
   };
   if (key == "auto_adaptive_control_enabled") { doSwitch(sw_auto_adaptive_); return; }
   if (key == "defrost_risk_handling_enabled") { doSwitch(sw_defrost_mit_);   return; }
   if (key == "smart_boost_enabled")           { doSwitch(sw_smart_boost_);   return; }
-  if (key == "force_dhw")                     { doSwitch(sw_force_dhw_);     return; } 
-  if (key == "sw_regular_dhw")                { doSwitch(sw_regular_dhw_);   return; }
+  if (key == "force_dhw")                     { doSwitch(sw_force_dhw_);     return; }
+  if (key == "ow_enable")                     { doSwitch(sw_ow_enable_);     return; }
   if (key == "power_mode")                    { doSwitch(sw_power_mode_);    return; }
+  if (key == "service_codes_enabled")           { doSwitch(sw_service_codes_enabled_); return; }
+  if (key == "holiday_mode")                    { doSwitch(sw_holiday_mode_);        return; }
+  if (key == "legionella_enabled")                { doSwitch(sw_legionella_dhw_automation_); return; }
+  if (key == "oil_return_enabled")                { doSwitch(sw_oil_return_enabled_); return; }
   if (key == "predictive_short_cycle_control_enabled") { doSwitch(pred_sc_switch_);   return; }
-  if (key == "use_dynamic_cost_solver")       { doSwitch(sw_use_solver_);    return; }
-  if (key == "show_solver_tab_enabled")       { doSwitch(sw_show_solver_tab_); this->odin_lfs_dirty_ = true; return; }
+
+  // Virtual thermostat wiring test (/vt-test): drive the zone contact by hand.
+  // Refused while the zone thermostat is still calling for heat or the ODIN
+  // override owns the relay — same interlock as the Manual Relay switch in YAML.
+  if (key == "vt_test_relay_z1" || key == "vt_test_relay_z2") {
+    const int z = (key.back() == '2') ? 1 : 0;
+    switch_::Switch *relay = (z == 0) ? sw_relay_z1_ : sw_relay_z2_;
+    switch_::Switch *ovr = (z == 0) ? sw_odin_override_z1_ : sw_odin_override_z2_;
+    climate::Climate *c = (z == 0) ? virtual_climate_z1_ : virtual_climate_z2_;
+    if (relay == nullptr) {
+      ESP_LOGW(TAG, "vt_test: no relay configured for zone %d", z + 1);
+      return;
+    }
+    if (fval > 0.5f) {
+      if (c != nullptr && c->mode != climate::CLIMATE_MODE_OFF) {
+        ESP_LOGW(TAG, "vt_test: zone %d contact NOT closed - turn off the virtual thermostat first", z + 1);
+        return;
+      }
+      if (ovr != nullptr && ovr->state) {
+        ESP_LOGW(TAG, "vt_test: zone %d contact NOT closed - ODIN relay override is active", z + 1);
+        return;
+      }
+      relay->turn_on();
+      vt_forced_[z] = true;
+      vt_force_until_ms_[z] = millis() + VT_FORCE_MAX_MS;
+      ESP_LOGW(TAG, "vt_test: zone %d contact closed, auto-release in %d s", z + 1, (int) (VT_FORCE_MAX_MS / 1000));
+    } else {
+      relay->turn_off();
+      vt_forced_[z] = false;
+      vt_force_until_ms_[z] = 0;
+      ESP_LOGI(TAG, "vt_test: zone %d contact opened", z + 1);
+    }
+    return;
+  }
 
   // Server control
   if (key == "server_control_enabled")             { doSwitch(sw_server_control_);          return; }
@@ -372,7 +443,7 @@ void EcodanDashboard::dispatch_set_(const std::string &key, const std::string &s
   if (key == "server_control_prohibit_z2_cooling") { doSwitch(sw_sc_prohibit_z2_cooling_);  return; }
 
   auto doSelect = [&](select::Select *sel) {
-    if (!sel) { ESP_LOGW(TAG, "Select not configured"); return; }
+    if (!sel) { ESP_LOGW(TAG, "Select not configured: key=%s", key.c_str()); return; }
     auto call = sel->make_call();
     if (is_string) {
       call.set_option(sval);
@@ -389,11 +460,15 @@ void EcodanDashboard::dispatch_set_(const std::string &key, const std::string &s
   if (key == "operating_mode_z2")     { doSelect(sel_operating_mode_z2_); return; }
   if (key == "temp_sensor_source_z1") { doSelect(sel_temp_source_z1_); return; } 
   if (key == "temp_sensor_source_z2") { doSelect(sel_temp_source_z2_); return; } 
-  if (key == "solver_dhw_mode")       { doSelect(solver_dhw_mode_); return; }
   if (key == "lockout_duration")      { doSelect(lockout_duration_); return; }
+  if (key == "lockout_strategy")      { doSelect(lockout_strategy_); return; }
+  if (key == "solver_kwh_meter_feedback_source") { doSelect(solver_kwh_meter_feedback_source_); return; }
+  for (int i = 0; i < OW_ROLE_COUNT; i++) {
+    if (key == OW_MAP_KEYS[i]) { doSelect(ow_sel_[i]); return; }
+  }
 
   auto doNumber = [&](number::Number *n) {
-    if (!n) { ESP_LOGW(TAG, "Number not configured"); return; }
+    if (!n) { ESP_LOGW(TAG, "Number not configured: key=%s", key.c_str()); return; }
     auto call = n->make_call();
     call.set_value(fval);
     call.perform();
@@ -406,29 +481,24 @@ void EcodanDashboard::dispatch_set_(const std::string &key, const std::string &s
   if (key == "cooling_smart_start_z1")       { doNumber(num_cooling_smart_start_z1_); return; }
   if (key == "minimum_cooling_flow_z1")      { doNumber(num_min_cooling_flow_z1_); return; }
   if (key == "minimum_cooling_flow_z2")      { doNumber(num_min_cooling_flow_z2_); return; }
+  if (key == "temperature_feedback_z1")      { doNumber(num_temperature_feedback_z1_); return; }
+  if (key == "temperature_feedback_z2")      { doNumber(num_temperature_feedback_z2_); return; }
+  if (key == "solver_kwh_meter_feedback")        { doNumber(solver_kwh_meter_feedback_); return; }
   if (key == "minimum_compressor_on_time")   { doNumber(minimum_compressor_on_time_); return; }
 
   if (key == "thermostat_hysteresis_z1")    { doNumber(num_hysteresis_z1_);    return; }
   if (key == "thermostat_hysteresis_z2")    { doNumber(num_hysteresis_z2_);    return; }
-  if (key == "raw_heat_produced") { doNumber(num_raw_heat_produced_); return; }
-  if (key == "raw_elec_consumed") { doNumber(num_raw_elec_consumed_); return; }
-  if (key == "raw_runtime_hours") { doNumber(num_raw_runtime_hours_); return; }
-  if (key == "raw_avg_outside_temp") { doNumber(num_raw_avg_outside_temp_); return; }
-  if (key == "raw_avg_room_temp") { doNumber(num_raw_avg_room_temp_); return; }
-  if (key == "raw_delta_room_temp") { doNumber(num_raw_delta_room_temp_); return; }
-  if (key == "raw_hl_tm_product") { doNumber(num_raw_hl_tm_product_); return; }
-  if (key == "raw_solar_factor") { doNumber(num_raw_solar_factor_); return; }
-  if (key == "battery_soc_kwh") { doNumber(num_battery_soc_kwh_); return; }
-  if (key == "battery_max_discharge_kw") { doNumber(num_battery_max_discharge_kw_); return; }
-  if (key == "dhw_start_threshold") { doNumber(num_dhw_start_threshold_); return; }
+  if (key == "legionella_dhw_setpoint") { doNumber(num_legionella_dhw_setpoint_); return; }
+  if (key == "oil_return_low_freq")     { doNumber(num_oil_return_low_freq_);     return; }
+  if (key == "oil_return_low_hours")    { doNumber(num_oil_return_low_hours_);    return; }
+  if (key == "oil_return_duration_min") { doNumber(num_oil_return_duration_min_); return; }
+  if (key == "oil_return_flow_delta_k") { doNumber(num_oil_return_flow_delta_k_); return; }
+  if (key == "ow_offset_0") { doNumber(ow_offset_[0]); return; }
+  if (key == "ow_offset_1") { doNumber(ow_offset_[1]); return; }
+  if (key == "ow_offset_2") { doNumber(ow_offset_[2]); return; }
+  if (key == "ow_offset_3") { doNumber(ow_offset_[3]); return; }
 
-  if (key == "raw_cool_produced") { doNumber(num_raw_cool_produced_); return; }
-  if (key == "raw_cool_elec_consumed") { doNumber(num_raw_cool_elec_consumed_); return; }
-  if (key == "raw_cool_runtime_hours") { doNumber(num_raw_cool_runtime_hours_); return; }
-  if (key == "raw_cool_avg_outside_temp") { doNumber(num_raw_cool_avg_outside_temp_); return; }
 
-  if (key == "predictive_short_cycle_high_delta_time_window")    { doNumber(pred_sc_time_);    return; }
-  if (key == "predictive_short_cycle_high_delta_threshold")    { doNumber(pred_sc_delta_);    return; }
 
   if (key == "dhw_setpoint" && dhw_climate_ != nullptr) {
     auto call = dhw_climate_->make_call();
@@ -439,7 +509,7 @@ void EcodanDashboard::dispatch_set_(const std::string &key, const std::string &s
   }
 
   auto doClimate = [&](climate::Climate *c, const char *name) {
-    if (!c) { ESP_LOGW(TAG, "%s climate not configured", name); return; }
+    if (!c) { ESP_LOGW(TAG, "%s climate not configured: key=%s", name, key.c_str()); return; }
     auto call = c->make_call();
     call.set_target_temperature(fval);
     call.perform();
@@ -456,31 +526,39 @@ void EcodanDashboard::dispatch_set_(const std::string &key, const std::string &s
   
   if (key == "virtual_climate_z1_mode" || key == "virtual_climate_z2_mode") {
     climate::Climate *c = (key == "virtual_climate_z1_mode") ? virtual_climate_z1_ : virtual_climate_z2_;
-    if (c && is_string) {
-      auto call = c->make_call();
-      if (sval == "heat") call.set_mode(climate::CLIMATE_MODE_HEAT);
-      else if (sval == "cool") call.set_mode(climate::CLIMATE_MODE_COOL);
-      else if (sval == "auto") call.set_mode(climate::CLIMATE_MODE_AUTO);
-      else call.set_mode(climate::CLIMATE_MODE_OFF);
-      call.perform();
-      ESP_LOGI(TAG, "%s set to %s", key.c_str(), sval.c_str());
-    }
+    if (!c) { ESP_LOGW(TAG, "Climate not configured: key=%s", key.c_str()); return; }
+    if (!is_string) { ESP_LOGW(TAG, "Expected string value for key=%s", key.c_str()); return; }
+    auto call = c->make_call();
+    if (sval == "heat") call.set_mode(climate::CLIMATE_MODE_HEAT);
+    else if (sval == "cool") call.set_mode(climate::CLIMATE_MODE_COOL);
+    else if (sval == "auto") call.set_mode(climate::CLIMATE_MODE_AUTO);
+    else call.set_mode(climate::CLIMATE_MODE_OFF);
+    call.perform();
+    ESP_LOGI(TAG, "%s set to %s", key.c_str(), sval.c_str());
     return;
   }
 
   if (key == "ui_use_room_z1" && ui_use_room_z1_) { ui_use_room_z1_->value() = (fval > 0.5); return; }
   if (key == "ui_use_room_z2" && ui_use_room_z2_) { ui_use_room_z2_->value() = (fval > 0.5); return; }
 
-  if (key == "solver_ip_address" && txt_solver_ip_ != nullptr && is_string) {
-    auto call = txt_solver_ip_->make_call();
+
+  auto doText = [&](text::Text *t) {
+    if (!t) { ESP_LOGW(TAG, "Text not configured: key=%s", key.c_str()); return; }
+    auto call = t->make_call();
     call.set_value(sval);
     call.perform();
-    ESP_LOGI(TAG, "Solver IP Address set and saved to: %s", sval.c_str());
-    return;
-  }
+    ESP_LOGI(TAG, "%s saved: %s", key.c_str(), sval.c_str());
+  };
+  if (key == "mqtt_broker_ip" && is_string)       { doText(txt_mqtt_broker_ip_); return; }
+  if (key == "mqtt_broker_port" && is_string)     { doText(txt_mqtt_broker_port_); return; }
+  if (key == "mqtt_user" && is_string)            { doText(txt_mqtt_user_); return; }
+  if (key == "mqtt_password" && is_string)        { doText(txt_mqtt_password_); return; }
+  if (key == "mqtt_topic_prefix" && is_string)    { doText(txt_mqtt_topic_prefix_); return; }
 
   if (is_string) {
      ESP_LOGW(TAG, "Unknown string key: %s", key.c_str());
+  } else {
+     ESP_LOGW(TAG, "Unknown key: %s (value=%.4f)", key.c_str(), fval);
   }
 }
 
@@ -531,16 +609,13 @@ void EcodanDashboard::update_snapshot_() {
   current_snapshot_.status_in6_request = get_b(status_in6_request_);
   current_snapshot_.status_zone2_enabled = get_b(status_zone2_enabled_);
   current_snapshot_.status_short_cycle_lockout = get_b(status_short_cycle_lockout_);
-  current_snapshot_.bin_solver_connected = get_b(bin_solver_connected_);
 
   current_snapshot_.pred_sc_switch = get_sw(pred_sc_switch_);
   current_snapshot_.sw_auto_adaptive = get_sw(sw_auto_adaptive_);
   current_snapshot_.sw_defrost_mit = get_sw(sw_defrost_mit_);
   current_snapshot_.sw_smart_boost = get_sw(sw_smart_boost_);
   current_snapshot_.sw_force_dhw = get_sw(sw_force_dhw_);
-  current_snapshot_.sw_regular_dhw = get_sw(sw_regular_dhw_);
-  current_snapshot_.sw_use_solver = get_sw(sw_use_solver_);
-  current_snapshot_.sw_show_solver_tab = get_sw(sw_show_solver_tab_);
+  current_snapshot_.sw_ow_enable = get_sw(sw_ow_enable_);
 
   // Server control
   current_snapshot_.sw_server_control        = get_sw(sw_server_control_);
@@ -549,6 +624,30 @@ void EcodanDashboard::update_snapshot_() {
   current_snapshot_.sw_sc_prohibit_z1_cooling = get_sw(sw_sc_prohibit_z1_cooling_);
   current_snapshot_.sw_sc_prohibit_z2_heating = get_sw(sw_sc_prohibit_z2_heating_);
   current_snapshot_.sw_sc_prohibit_z2_cooling = get_sw(sw_sc_prohibit_z2_cooling_);
+
+  // Virtual thermostat wiring test (/vt-test): raw bus facts and driven relay
+  if (ecodan_ != nullptr) {
+    const auto &st = ecodan_->get_status();
+    current_snapshot_.dip1 = st.DipSwitch1;
+    current_snapshot_.dip2 = st.DipSwitch2;
+    current_snapshot_.dip3 = st.DipSwitch3;
+    current_snapshot_.master_z1 = st.MasterZone1;
+    current_snapshot_.master_z2 = st.MasterZone2;
+    current_snapshot_.prohibit_heat_z1 = st.ProhibitHeatingZ1;
+    current_snapshot_.prohibit_heat_z2 = st.ProhibitHeatingZ2;
+    // Oil return boost: monobloc (dip SW1-7 ON) manages oil internally — not applicable.
+    current_snapshot_.monobloc = st.is_monobloc();
+  }
+  current_snapshot_.vt_relay_z1 = get_sw(sw_relay_z1_);
+  current_snapshot_.vt_relay_z2 = get_sw(sw_relay_z2_);
+  current_snapshot_.vt_ovr_z1 = get_sw(sw_odin_override_z1_);
+  current_snapshot_.vt_ovr_z2 = get_sw(sw_odin_override_z2_);
+  current_snapshot_.vt_force_z1 = vt_forced_[0];
+  current_snapshot_.vt_force_z2 = vt_forced_[1];
+  current_snapshot_.vt_left_z1 = vt_forced_[0] ? (int32_t) (vt_force_until_ms_[0] - millis()) / 1000.0f : 0.0f;
+  current_snapshot_.vt_left_z2 = vt_forced_[1] ? (int32_t) (vt_force_until_ms_[1] - millis()) / 1000.0f : 0.0f;
+  current_snapshot_.vt_input_z1 = (num_vt_input_z1_ != nullptr && num_vt_input_z1_->has_state()) ? num_vt_input_z1_->state : NAN;
+  current_snapshot_.vt_input_z2 = (num_vt_input_z2_ != nullptr && num_vt_input_z2_->has_state()) ? num_vt_input_z2_->state : NAN;
 
   // Populate Floats
   current_snapshot_.hp_feed_temp = get_f(hp_feed_temp_);
@@ -570,9 +669,16 @@ void EcodanDashboard::update_snapshot_() {
   current_snapshot_.dhw_consumed = get_f(dhw_consumed_);
   current_snapshot_.dhw_delivered = get_f(dhw_delivered_);
   current_snapshot_.dhw_cop = get_f(dhw_cop_);
-  current_snapshot_.solver_dhw_mode = get_sel(solver_dhw_mode_);
   current_snapshot_.sel_lockout_duration = get_sel(lockout_duration_);
+  current_snapshot_.sel_lockout_strategy = get_sel(lockout_strategy_);
   current_snapshot_.sw_power_mode = get_sw(sw_power_mode_);
+  current_snapshot_.sw_service_codes_enabled = get_sw(sw_service_codes_enabled_);
+  current_snapshot_.sw_holiday_mode = get_sw(sw_holiday_mode_);
+  current_snapshot_.sw_legionella_enable = get_sw(sw_legionella_dhw_automation_);
+  current_snapshot_.sw_oil_return_enabled = get_sw(sw_oil_return_enabled_);
+  current_snapshot_.oil_return_active = (bin_oil_return_active_ && bin_oil_return_active_->has_state())
+                                          ? bin_oil_return_active_->state : false;
+  current_snapshot_.oil_return_low_speed_hours = get_f(sensor_oil_return_low_speed_hours_);
 
   current_snapshot_.heating_consumed = get_f(heating_consumed_);
   current_snapshot_.heating_produced = get_f(heating_produced_);
@@ -592,41 +698,62 @@ void EcodanDashboard::update_snapshot_() {
   get_n(num_min_flow_temp_z2_, current_snapshot_.num_min_flow_temp_z2);
   get_n(num_hysteresis_z1_, current_snapshot_.num_hysteresis_z1);
   get_n(num_hysteresis_z2_, current_snapshot_.num_hysteresis_z2);
-  get_n(pred_sc_time_, current_snapshot_.pred_sc_time);
-  get_n(pred_sc_delta_, current_snapshot_.pred_sc_delta);
   get_n(minimum_compressor_on_time_, current_snapshot_.num_min_compressor_on_time);
 
   // cooling settings
   get_n(num_cooling_smart_start_z1_, current_snapshot_.num_cooling_smart_start_z1);
   get_n(num_min_cooling_flow_z1_, current_snapshot_.num_min_cooling_flow_z1);
   get_n(num_min_cooling_flow_z2_, current_snapshot_.num_min_cooling_flow_z2);
+  get_n(num_temperature_feedback_z1_, current_snapshot_.num_temperature_feedback_z1);
+  get_n(num_temperature_feedback_z2_, current_snapshot_.num_temperature_feedback_z2);
 
-  // solver data
-  get_n(num_raw_heat_produced_, current_snapshot_.num_raw_heat_produced);
-  get_n(num_raw_elec_consumed_, current_snapshot_.num_raw_elec_consumed);
-  get_n(num_raw_runtime_hours_, current_snapshot_.num_raw_runtime_hours);
-  get_n(num_raw_avg_outside_temp_, current_snapshot_.num_raw_avg_outside_temp);
-  get_n(num_raw_avg_room_temp_, current_snapshot_.num_raw_avg_room_temp);
-  get_n(num_raw_delta_room_temp_, current_snapshot_.num_raw_delta_room_temp);
-  get_n(num_raw_hl_tm_product_, current_snapshot_.num_raw_hl_tm_product);
-  get_n(num_raw_solar_factor_, current_snapshot_.num_raw_solar_factor);
+  // kWh meter feedback (external energy meter reading)
+  get_n(solver_kwh_meter_feedback_, current_snapshot_.num_solver_kwh_meter_feedback);
 
-  get_n(num_raw_cool_produced_, current_snapshot_.num_raw_cool_produced);
-  get_n(num_raw_cool_elec_consumed_, current_snapshot_.num_raw_cool_elec_consumed);
-  get_n(num_raw_cool_runtime_hours_, current_snapshot_.num_raw_cool_runtime_hours);
-  get_n(num_raw_cool_avg_outside_temp_, current_snapshot_.num_raw_cool_avg_outside_temp);
+  get_n(num_legionella_dhw_setpoint_, current_snapshot_.num_legionella_dhw_setpoint);
+  get_n(num_oil_return_low_freq_, current_snapshot_.num_oil_return_low_freq);
+  get_n(num_oil_return_low_hours_, current_snapshot_.num_oil_return_low_hours);
+  get_n(num_oil_return_duration_min_, current_snapshot_.num_oil_return_duration_min);
+  get_n(num_oil_return_flow_delta_k_, current_snapshot_.num_oil_return_flow_delta_k);
 
-  get_n(num_battery_soc_kwh_, current_snapshot_.num_battery_soc_kwh);
-  get_n(num_battery_max_discharge_kw_, current_snapshot_.num_battery_max_discharge_kw);
-
-  get_n(num_dhw_start_threshold_, current_snapshot_.num_dhw_start_threshold);
-
-  if (txt_solver_ip_ && txt_solver_ip_->has_state()) {
-    strncpy(current_snapshot_.txt_solver_ip, txt_solver_ip_->state.c_str(), sizeof(current_snapshot_.txt_solver_ip) - 1);
-    current_snapshot_.txt_solver_ip[sizeof(current_snapshot_.txt_solver_ip) - 1] = '\0';
+  // -1.0 is the "no stored setpoint" sentinel — surface it as null
+  if (legionella_saved_dhw_setpoint_ != nullptr && legionella_saved_dhw_setpoint_->value() >= 0.0f) {
+    current_snapshot_.legionella_saved_dhw_setpoint = legionella_saved_dhw_setpoint_->value();
   } else {
-    current_snapshot_.txt_solver_ip[0] = '\0';
+    current_snapshot_.legionella_saved_dhw_setpoint = NAN;
   }
+
+  if (txt_mqtt_broker_ip_ && txt_mqtt_broker_ip_->has_state()) {
+    strncpy(current_snapshot_.txt_mqtt_broker_ip, txt_mqtt_broker_ip_->state.c_str(), sizeof(current_snapshot_.txt_mqtt_broker_ip) - 1);
+    current_snapshot_.txt_mqtt_broker_ip[sizeof(current_snapshot_.txt_mqtt_broker_ip) - 1] = '\0';
+  } else {
+    current_snapshot_.txt_mqtt_broker_ip[0] = '\0';
+  }
+  if (txt_mqtt_broker_port_ && txt_mqtt_broker_port_->has_state()) {
+    strncpy(current_snapshot_.txt_mqtt_broker_port, txt_mqtt_broker_port_->state.c_str(), sizeof(current_snapshot_.txt_mqtt_broker_port) - 1);
+    current_snapshot_.txt_mqtt_broker_port[sizeof(current_snapshot_.txt_mqtt_broker_port) - 1] = '\0';
+  } else {
+    strncpy(current_snapshot_.txt_mqtt_broker_port, "1883", sizeof(current_snapshot_.txt_mqtt_broker_port) - 1);
+  }
+  if (txt_mqtt_user_ && txt_mqtt_user_->has_state()) {
+    strncpy(current_snapshot_.txt_mqtt_user, txt_mqtt_user_->state.c_str(), sizeof(current_snapshot_.txt_mqtt_user) - 1);
+    current_snapshot_.txt_mqtt_user[sizeof(current_snapshot_.txt_mqtt_user) - 1] = '\0';
+  } else {
+    current_snapshot_.txt_mqtt_user[0] = '\0';
+  }
+  if (txt_mqtt_password_ && txt_mqtt_password_->has_state()) {
+    strncpy(current_snapshot_.txt_mqtt_password, txt_mqtt_password_->state.c_str(), sizeof(current_snapshot_.txt_mqtt_password) - 1);
+    current_snapshot_.txt_mqtt_password[sizeof(current_snapshot_.txt_mqtt_password) - 1] = '\0';
+  } else {
+    current_snapshot_.txt_mqtt_password[0] = '\0';
+  }
+  if (txt_mqtt_topic_prefix_ && txt_mqtt_topic_prefix_->has_state()) {
+    strncpy(current_snapshot_.txt_mqtt_topic_prefix, txt_mqtt_topic_prefix_->state.c_str(), sizeof(current_snapshot_.txt_mqtt_topic_prefix) - 1);
+    current_snapshot_.txt_mqtt_topic_prefix[sizeof(current_snapshot_.txt_mqtt_topic_prefix) - 1] = '\0';
+  } else {
+    current_snapshot_.txt_mqtt_topic_prefix[0] = '\0';
+  }
+
 
   // Use external kWh meter if selected, otherwise fallback to internal Ecodan sensor
   if (solver_kwh_meter_feedback_source_ != nullptr && solver_kwh_meter_feedback_source_->active_index().value_or(0) != 0) {
@@ -652,6 +779,14 @@ void EcodanDashboard::update_snapshot_() {
   current_snapshot_.sel_operating_mode_z2 = get_sel(sel_operating_mode_z2_);
   current_snapshot_.sel_temp_source_z1 = get_sel(sel_temp_source_z1_);
   current_snapshot_.sel_temp_source_z2 = get_sel(sel_temp_source_z2_);
+  current_snapshot_.sel_solver_kwh_meter_feedback_source = get_sel(solver_kwh_meter_feedback_source_);
+
+  for (int i = 0; i < OW_PROBE_COUNT; i++) current_snapshot_.ow_sensor[i] = get_f(ow_sensor_[i]);
+  for (int i = 0; i < OW_PROBE_COUNT; i++) get_n(ow_offset_[i], current_snapshot_.ow_offset[i]);
+  for (int i = 0; i < OW_ROLE_COUNT; i++) {
+    current_snapshot_.ow_map[i]  = get_sel(ow_sel_[i]);
+    current_snapshot_.ow_role[i] = get_f(ow_role_[i]);
+  }
 
   // Safely copy string into fixed char array
   if (version_ && version_->has_state()) {
@@ -664,7 +799,7 @@ void EcodanDashboard::update_snapshot_() {
   // Local IP via esp_netif
   {
     esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-    if (!netif) netif = esp_netif_next_unsafe(nullptr);  // fallback: first available
+    // REMOVED: esp_netif_next_unsafe to prevent TLSF heap corruption during reconnects
     esp_netif_ip_info_t ip_info{};
     if (netif && esp_netif_get_ip_info(netif, &ip_info) == ESP_OK && ip_info.ip.addr != 0) {
       snprintf(current_snapshot_.local_ip, sizeof(current_snapshot_.local_ip),
@@ -678,7 +813,15 @@ void EcodanDashboard::update_snapshot_() {
 }
 
 void EcodanDashboard::handle_state_(AsyncWebServerRequest *request) {
-  DashboardSnapshot snap;
+  // Move ~800-byte structure to the heap to protect the task stack
+  auto snap_ptr = std::unique_ptr<DashboardSnapshot>(new DashboardSnapshot());
+  if (!snap_ptr) {
+    httpd_req_t *req_err = *request;
+    httpd_resp_set_status(req_err, "500 Internal Server Error");
+    httpd_resp_send(req_err, "Out of Memory", HTTPD_RESP_USE_STRLEN);
+    return;
+  }
+  DashboardSnapshot &snap = *snap_ptr;
 
   if (snapshot_mutex_ != NULL && xSemaphoreTake(snapshot_mutex_, pdMS_TO_TICKS(500)) == pdTRUE) {
     snap = current_snapshot_;
@@ -688,6 +831,7 @@ void EcodanDashboard::handle_state_(AsyncWebServerRequest *request) {
     httpd_req_t *req_err = *request;
     httpd_resp_set_status(req_err, "503 Service Unavailable");
     httpd_resp_set_type(req_err, "text/plain");
+    httpd_resp_set_hdr(req_err, "Connection", "close");
     httpd_resp_send(req_err, "System busy, try again", HTTPD_RESP_USE_STRLEN);
     return;
   }
@@ -699,13 +843,10 @@ void EcodanDashboard::handle_state_(AsyncWebServerRequest *request) {
   httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
   httpd_resp_set_hdr(req, "Connection", "close");
 
-  // Shared 2KB heap buffer — flushed per logical block to stay well within limits.
-  // Each block is at most ~600 bytes so there is comfortable headroom.
   constexpr size_t BUF_SIZE = 2048;
   std::vector<char> buf(BUF_SIZE);
   int off = 0;
 
-  // Send current buffer contents and reset offset. Returns false on TCP error.
   auto flush = [&]() -> bool {
     if (off <= 0) return true;
     bool ok = (httpd_resp_send_chunk(req, buf.data(), off) == ESP_OK);
@@ -713,31 +854,46 @@ void EcodanDashboard::handle_state_(AsyncWebServerRequest *request) {
     return ok;
   };
 
-  // Append helpers — write into buf[], flush automatically when >75% full.
+  auto space_left = [&]() -> size_t {
+    return (off < (int)BUF_SIZE) ? (BUF_SIZE - (size_t)off) : 0;
+  };
+
+  // Safe snprintf accumulation logic to prevent offset runaway
+  auto safe_add_offset = [&](int written) {
+      if (written > 0) {
+          off += (written < (int)space_left()) ? written : (int)space_left();
+      }
+      if (off > (int)(BUF_SIZE * 3 / 4)) flush();
+  };
+
   auto p_f = [&](const char* k, float v) {
-    if (!std::isnan(v)) off += snprintf(buf.data() + off, BUF_SIZE - off, "\"%s\":%.2f,", k, v);
-    else                off += snprintf(buf.data() + off, BUF_SIZE - off, "\"%s\":null,", k);
-    if (off > (int)(BUF_SIZE * 3 / 4)) flush();
+    int w;
+    if (!std::isnan(v)) w = snprintf(buf.data() + off, space_left(), "\"%s\":%.2f,", k, v);
+    else                w = snprintf(buf.data() + off, space_left(), "\"%s\":null,", k);
+    safe_add_offset(w);
   };
   auto p_b = [&](const char* k, bool v) {
-    off += snprintf(buf.data() + off, BUF_SIZE - off, "\"%s\":%s,", k, v ? "true" : "false");
-    if (off > (int)(BUF_SIZE * 3 / 4)) flush();
+    int w = snprintf(buf.data() + off, space_left(), "\"%s\":%s,", k, v ? "true" : "false");
+    safe_add_offset(w);
   };
   auto p_n = [&](const char* k, float v) {
-    if (!std::isnan(v)) off += snprintf(buf.data() + off, BUF_SIZE - off, "\"%s\":%.4g,", k, v);
-    else                off += snprintf(buf.data() + off, BUF_SIZE - off, "\"%s\":null,", k);
-    if (off > (int)(BUF_SIZE * 3 / 4)) flush();
+    int w;
+    if (!std::isnan(v)) w = snprintf(buf.data() + off, space_left(), "\"%s\":%.4g,", k, v);
+    else                w = snprintf(buf.data() + off, space_left(), "\"%s\":null,", k);
+    safe_add_offset(w);
   };
   auto p_lim = [&](const char* k, const DashboardSnapshot::NumData& d) {
-    if (!std::isnan(d.min)) off += snprintf(buf.data() + off, BUF_SIZE - off,
+    int w;
+    if (!std::isnan(d.min)) w = snprintf(buf.data() + off, space_left(),
                                 "\"%s\":{\"min\":%.4g,\"max\":%.4g,\"step\":%.4g},", k, d.min, d.max, d.step);
-    else                    off += snprintf(buf.data() + off, BUF_SIZE - off, "\"%s\":null,", k);
-    if (off > (int)(BUF_SIZE * 3 / 4)) flush();
+    else                    w = snprintf(buf.data() + off, space_left(), "\"%s\":null,", k);
+    safe_add_offset(w);
   };
   auto p_sel = [&](const char* k, int v) {
-    if (v >= 0) off += snprintf(buf.data() + off, BUF_SIZE - off, "\"%s\":\"%d\",", k, v);
-    else        off += snprintf(buf.data() + off, BUF_SIZE - off, "\"%s\":null,", k);
-    if (off > (int)(BUF_SIZE * 3 / 4)) flush();
+    int w;
+    if (v >= 0) w = snprintf(buf.data() + off, space_left(), "\"%s\":\"%d\",", k, v);
+    else        w = snprintf(buf.data() + off, space_left(), "\"%s\":null,", k);
+    safe_add_offset(w);
   };
   auto p_act = [&](const char* k, int a) {
     const char* s = "idle";
@@ -746,25 +902,24 @@ void EcodanDashboard::handle_state_(AsyncWebServerRequest *request) {
     else if (a == climate::CLIMATE_ACTION_COOLING)    s = "cooling";
     else if (a == climate::CLIMATE_ACTION_HEATING)    s = "heating";
     else if (a == climate::CLIMATE_ACTION_DRYING)     s = "drying";
-    off += snprintf(buf.data() + off, BUF_SIZE - off, "\"%s\":\"%s\",", k, s);
-    if (off > (int)(BUF_SIZE * 3 / 4)) flush();
+    int w = snprintf(buf.data() + off, space_left(), "\"%s\":\"%s\",", k, s);
+    safe_add_offset(w);
   };
   auto p_mod = [&](const char* k, int m) {
     const char* s = "off";
     if      (m == climate::CLIMATE_MODE_HEAT) s = "heat";
     else if (m == climate::CLIMATE_MODE_COOL) s = "cool";
     else if (m == climate::CLIMATE_MODE_AUTO) s = "auto";
-    off += snprintf(buf.data() + off, BUF_SIZE - off, "\"%s\":\"%s\",", k, s);
-    if (off > (int)(BUF_SIZE * 3 / 4)) flush();
+    int w = snprintf(buf.data() + off, space_left(), "\"%s\":\"%s\",", k, s);
+    safe_add_offset(w);
   };
 
-  // --- Opening brace + ui flags ---
-  off += snprintf(buf.data() + off, BUF_SIZE - off,
+  int w_start = snprintf(buf.data() + off, space_left(),
     "{\"ui_use_room_z1\":%s,\"ui_use_room_z2\":%s,",
     snap.ui_use_room_z1 ? "true" : "false",
     snap.ui_use_room_z2 ? "true" : "false");
+  safe_add_offset(w_start);
 
-  // --- HP sensor floats ---
   p_f("hp_feed_temp",                  snap.hp_feed_temp);
   p_f("hp_return_temp",                snap.hp_return_temp);
   p_f("outside_temp",                  snap.outside_temp);
@@ -780,7 +935,6 @@ void EcodanDashboard::handle_state_(AsyncWebServerRequest *request) {
   p_f("wifi_signal_db",                snap.wifi_signal_db);
   if (!flush()) { httpd_resp_send_chunk(req, nullptr, 0); return; }
 
-  // --- DHW ---
   p_f("dhw_temp",              snap.dhw_temp);
   p_f("dhw_flow_temp_target",  snap.dhw_flow_temp_target);
   p_f("dhw_flow_temp_drop",    snap.dhw_flow_temp_drop);
@@ -788,7 +942,6 @@ void EcodanDashboard::handle_state_(AsyncWebServerRequest *request) {
   p_f("dhw_delivered",         snap.dhw_delivered);
   p_f("dhw_cop",               snap.dhw_cop);
 
-  // --- Heating / cooling ---
   p_f("heating_consumed",  snap.heating_consumed);
   p_f("heating_produced",  snap.heating_produced);
   p_f("heating_cop",       snap.heating_cop);
@@ -799,7 +952,6 @@ void EcodanDashboard::handle_state_(AsyncWebServerRequest *request) {
   p_f("z2_flow_temp_target", snap.z2_flow_temp_target);
   if (!flush()) { httpd_resp_send_chunk(req, nullptr, 0); return; }
 
-  // --- Number settings ---
   p_n("auto_adaptive_setpoint_bias",   snap.num_aa_setpoint_bias.val);
   p_lim("aa_bias_lim",                 snap.num_aa_setpoint_bias);
   p_n("maximum_heating_flow_temp",     snap.num_max_flow_temp.val);
@@ -814,15 +966,10 @@ void EcodanDashboard::handle_state_(AsyncWebServerRequest *request) {
   p_lim("hysteresis_z1_lim",           snap.num_hysteresis_z1);
   p_n("thermostat_hysteresis_z2",      snap.num_hysteresis_z2.val);
   p_lim("hysteresis_z2_lim",           snap.num_hysteresis_z2);
-  p_n("pred_sc_time",                  snap.pred_sc_time.val);
-  p_lim("pred_sc_time_lim",            snap.pred_sc_time);
-  p_n("pred_sc_delta",                 snap.pred_sc_delta.val);
-  p_lim("pred_sc_delta_lim",           snap.pred_sc_delta);
   p_n("min_compressor_on_time",        snap.num_min_compressor_on_time.val);
   p_lim("min_compressor_on_time_lim",  snap.num_min_compressor_on_time);
   if (!flush()) { httpd_resp_send_chunk(req, nullptr, 0); return; }
 
-  // --- Climate zones ---
   p_n("z1_current_temp", snap.virt_z1.curr);  p_n("z1_setpoint", snap.virt_z1.tar);
   p_act("z1_action", snap.virt_z1.action);    p_mod("z1_mode", snap.virt_z1.mode);
   p_n("z2_current_temp", snap.virt_z2.curr);  p_n("z2_setpoint", snap.virt_z2.tar);
@@ -835,7 +982,6 @@ void EcodanDashboard::handle_state_(AsyncWebServerRequest *request) {
   p_n("flow_z2_current", snap.flow_z2.curr);  p_n("flow_z2_setpoint", snap.flow_z2.tar);
   if (!flush()) { httpd_resp_send_chunk(req, nullptr, 0); return; }
 
-  // --- Binary / switch status ---
   p_b("status_compressor",           snap.status_compressor);
   p_b("status_booster",              snap.status_booster);
   p_b("status_defrost",              snap.status_defrost);
@@ -849,27 +995,31 @@ void EcodanDashboard::handle_state_(AsyncWebServerRequest *request) {
   p_b("defrost_risk_handling_enabled", snap.sw_defrost_mit);
   p_b("smart_boost_enabled",         snap.sw_smart_boost);
   p_b("force_dhw",                   snap.sw_force_dhw);
-  p_b("sw_regular_dhw",              snap.sw_regular_dhw);
+  p_b("ow_enable",                   snap.sw_ow_enable);
   p_b("power_mode", snap.sw_power_mode);
+  p_b("service_codes_enabled", snap.sw_service_codes_enabled);
+  p_b("holiday_mode",          snap.sw_holiday_mode);
+  p_b("legionella_enabled", snap.sw_legionella_enable);
 
-  // --- Cooling settings ---
   p_n("cooling_smart_start_z1",  snap.num_cooling_smart_start_z1.val);
   p_lim("cool_smart_z1_lim",     snap.num_cooling_smart_start_z1);
   p_n("minimum_cooling_flow_z1", snap.num_min_cooling_flow_z1.val);
   p_lim("min_cool_flow_z1_lim",  snap.num_min_cooling_flow_z1);
   p_n("minimum_cooling_flow_z2", snap.num_min_cooling_flow_z2.val);
   p_lim("min_cool_flow_z2_lim",  snap.num_min_cooling_flow_z2);
+  p_n("temperature_feedback_z1", snap.num_temperature_feedback_z1.val);
+  p_lim("temp_feedback_z1_lim",  snap.num_temperature_feedback_z1);
+  p_n("temperature_feedback_z2", snap.num_temperature_feedback_z2.val);
+  p_lim("temp_feedback_z2_lim",  snap.num_temperature_feedback_z2);
+  p_n("solver_kwh_meter_feedback", snap.num_solver_kwh_meter_feedback.val);
+  p_lim("solver_kwh_meter_feedback_lim", snap.num_solver_kwh_meter_feedback);
 
   if (!flush()) { httpd_resp_send_chunk(req, nullptr, 0); return; }
 
-  // --- Solver ---
-  p_b("use_dynamic_cost_solver", snap.sw_use_solver);
-  p_b("show_solver_tab",         snap.sw_show_solver_tab);
-  p_b("solver_connected",        snap.bin_solver_connected);
-  p_sel("solver_dhw_mode", snap.solver_dhw_mode);
   p_sel("lockout_duration", snap.sel_lockout_duration);
+  p_sel("lockout_strategy", snap.sel_lockout_strategy);
+  p_sel("solver_kwh_meter_feedback_source", snap.sel_solver_kwh_meter_feedback_source);
 
-  // --- Server control ---
   p_b("server_control_enabled",          snap.sw_server_control);
   p_b("server_control_prohibit_dhw",     snap.sw_sc_prohibit_dhw);
   p_b("server_control_prohibit_z1_heating", snap.sw_sc_prohibit_z1_heating);
@@ -877,60 +1027,64 @@ void EcodanDashboard::handle_state_(AsyncWebServerRequest *request) {
   p_b("server_control_prohibit_z2_heating", snap.sw_sc_prohibit_z2_heating);
   p_b("server_control_prohibit_z2_cooling", snap.sw_sc_prohibit_z2_cooling);
 
-  // --- Raw physics EMA numbers ---
-  p_n("raw_heat_produced",      snap.num_raw_heat_produced.val);
-  p_lim("raw_heat_produced_lim",snap.num_raw_heat_produced);
-  p_n("raw_elec_consumed",      snap.num_raw_elec_consumed.val);
-  p_lim("raw_elec_consumed_lim",snap.num_raw_elec_consumed);
-  p_n("raw_runtime_hours",      snap.num_raw_runtime_hours.val);
-  p_lim("raw_runtime_hours_lim",snap.num_raw_runtime_hours);
-  p_n("raw_avg_outside_temp",   snap.num_raw_avg_outside_temp.val);
-  p_lim("raw_avg_outside_temp_lim", snap.num_raw_avg_outside_temp);
-  p_n("raw_avg_room_temp",      snap.num_raw_avg_room_temp.val);
-  p_lim("raw_avg_room_temp_lim",snap.num_raw_avg_room_temp);
-  p_n("raw_delta_room_temp",    snap.num_raw_delta_room_temp.val);
-  p_lim("raw_delta_room_temp_lim", snap.num_raw_delta_room_temp);
-  p_n("raw_hl_tm_product",      snap.num_raw_hl_tm_product.val);
-  p_n("raw_solar_factor",       snap.num_raw_solar_factor.val);
-  p_lim("raw_solar_factor_lim", snap.num_raw_solar_factor);
-  p_n("battery_soc_kwh",        snap.num_battery_soc_kwh.val);
-  p_lim("battery_soc_kwh_lim",  snap.num_battery_soc_kwh);
-  p_n("battery_max_discharge_kw",     snap.num_battery_max_discharge_kw.val);
-  p_lim("battery_max_discharge_kw_lim", snap.num_battery_max_discharge_kw);
-  p_n("dhw_start_threshold",    snap.num_dhw_start_threshold.val);
-  p_lim("dhw_start_threshold_lim", snap.num_dhw_start_threshold);
+  p_n("legionella_dhw_setpoint",  snap.num_legionella_dhw_setpoint.val);
+  p_lim("legionella_dhw_setpoint_lim", snap.num_legionella_dhw_setpoint);
+  p_f("legionella_saved_dhw_setpoint", snap.legionella_saved_dhw_setpoint);
 
-  p_n("raw_cool_produced",      snap.num_raw_cool_produced.val);
-  p_lim("raw_cool_produced_lim",snap.num_raw_cool_produced);
-  p_n("raw_cool_elec_consumed", snap.num_raw_cool_elec_consumed.val);
-  p_lim("raw_cool_elec_consumed_lim",snap.num_raw_cool_elec_consumed);
-  p_n("raw_cool_runtime_hours", snap.num_raw_cool_runtime_hours.val);
-  p_lim("raw_cool_runtime_hours_lim",snap.num_raw_cool_runtime_hours);
-  p_n("raw_cool_avg_outside_temp",   snap.num_raw_cool_avg_outside_temp.val);
-  p_lim("raw_cool_avg_outside_temp_lim", snap.num_raw_cool_avg_outside_temp);
-  
+  p_b("oil_return_enabled", snap.sw_oil_return_enabled);
+  p_b("oil_return_active",  snap.oil_return_active);
+  p_b("monobloc",           snap.monobloc);
+  p_n("oil_return_low_freq",     snap.num_oil_return_low_freq.val);
+  p_lim("oil_return_low_freq_lim",     snap.num_oil_return_low_freq);
+  p_n("oil_return_low_hours",    snap.num_oil_return_low_hours.val);
+  p_lim("oil_return_low_hours_lim",    snap.num_oil_return_low_hours);
+  p_n("oil_return_duration_min", snap.num_oil_return_duration_min.val);
+  p_lim("oil_return_duration_min_lim", snap.num_oil_return_duration_min);
+  p_n("oil_return_flow_delta_k", snap.num_oil_return_flow_delta_k.val);
+  p_lim("oil_return_flow_delta_k_lim", snap.num_oil_return_flow_delta_k);
+  p_f("oil_return_low_speed_hours", snap.oil_return_low_speed_hours);
+
   if (!flush()) { httpd_resp_send_chunk(req, nullptr, 0); return; }
 
-  // --- String fields (solver IP, version) — escape inline into buf ---
-  off += snprintf(buf.data() + off, BUF_SIZE - off, "\"solver_ip_address\":\"");
-  for (char *c = snap.txt_solver_ip; *c != '\0'; ++c) {
-    if      (*c == '"')  { buf[off++] = '\\'; buf[off++] = '"'; }
-    else if (*c == '\\') { buf[off++] = '\\'; buf[off++] = '\\'; }
-    else                 { buf[off++] = *c; }
-  }
-  off += snprintf(buf.data() + off, BUF_SIZE - off, "\",\"latest_version\":\"");
-  for (char *c = snap.version; *c != '\0'; ++c) {
-    if      (*c == '"')  { buf[off++] = '\\'; buf[off++] = '"'; }
-    else if (*c == '\\') { buf[off++] = '\\'; buf[off++] = '\\'; }
-    else                 { buf[off++] = *c; }
-  }
-  off += snprintf(buf.data() + off, BUF_SIZE - off, "\",");
+  // Safe string appending (prevents manual array out-of-bounds writes)
+  auto append_safe_char = [&](char c) {
+      if (off >= (int)BUF_SIZE - 1) flush();
+      buf[off++] = c;
+  };
 
-  // --- operation_mode + selects + closing ---
-  if (!std::isnan(snap.operation_mode))
-    off += snprintf(buf.data() + off, BUF_SIZE - off, "\"operation_mode\":%d,", (int)snap.operation_mode);
-  else
-    off += snprintf(buf.data() + off, BUF_SIZE - off, "\"operation_mode\":null,");
+  // Append "key":"escaped-value", for Odin config card text fields
+  auto p_txt = [&](const char* k, const char* v, int maxlen) {
+    int w = snprintf(buf.data() + off, space_left(), "\"%s\":\"", k);
+    safe_add_offset(w);
+    for (int i = 0; i < maxlen && v[i] != '\0'; ++i) {
+      char c = v[i];
+      if      (c == '"')  { append_safe_char('\\'); append_safe_char('"'); }
+      else if (c == '\\') { append_safe_char('\\'); append_safe_char('\\'); }
+      else                { append_safe_char(c); }
+    }
+    int w2 = snprintf(buf.data() + off, space_left(), "\",");
+    safe_add_offset(w2);
+  };
+
+  int w1 = snprintf(buf.data() + off, space_left(), "\"latest_version\":\"");
+  safe_add_offset(w1);
+  for (size_t i = 0; i < sizeof(snap.version) - 1 && snap.version[i] != '\0'; ++i) {
+    char c = snap.version[i];
+    if      (c == '"')  { append_safe_char('\\'); append_safe_char('"'); }
+    else if (c == '\\') { append_safe_char('\\'); append_safe_char('\\'); }
+    else                { append_safe_char(c); }
+  }
+  
+  int w3 = snprintf(buf.data() + off, space_left(), "\",");
+  safe_add_offset(w3);
+
+  if (!std::isnan(snap.operation_mode)) {
+    int w4 = snprintf(buf.data() + off, space_left(), "\"operation_mode\":%d,", (int)snap.operation_mode);
+    safe_add_offset(w4);
+  } else {
+    int w5 = snprintf(buf.data() + off, space_left(), "\"operation_mode\":null,");
+    safe_add_offset(w5);
+  }
 
   p_sel("heating_system_type",   snap.sel_heating_system_type);
   p_sel("room_temp_source_z1",   snap.sel_room_temp_source_z1);
@@ -940,7 +1094,42 @@ void EcodanDashboard::handle_state_(AsyncWebServerRequest *request) {
   p_sel("temp_sensor_source_z1", snap.sel_temp_source_z1);
   p_sel("temp_sensor_source_z2", snap.sel_temp_source_z2);
 
-  off += snprintf(buf.data() + off, BUF_SIZE - off, "\"local_ip\":\"%s\",\"_uptime_ms\":%u}", snap.local_ip, millis());
+  p_txt("mqtt_broker_ip",      snap.txt_mqtt_broker_ip,      31);
+  p_txt("mqtt_broker_port",    snap.txt_mqtt_broker_port,     7);
+  p_txt("mqtt_user",           snap.txt_mqtt_user,           31);
+  p_txt("mqtt_password",       snap.txt_mqtt_password,       31);
+  p_txt("mqtt_topic_prefix",   snap.txt_mqtt_topic_prefix,   31);
+
+  for (int i = 0; i < OW_PROBE_COUNT; i++) {
+    p_f(OW_SENSOR_KEYS[i], snap.ow_sensor[i]);
+    p_n(OW_OFFSET_KEYS[i], snap.ow_offset[i].val);
+    p_lim(OW_OFFSET_LIM_KEYS[i], snap.ow_offset[i]);
+  }
+  for (int i = 0; i < OW_ROLE_COUNT; i++) {
+    p_sel(OW_MAP_KEYS[i], snap.ow_map[i]);
+    p_f(OW_ROLE_KEYS[i], snap.ow_role[i]);
+  }
+
+  if (!flush()) { httpd_resp_send_chunk(req, nullptr, 0); return; }
+
+  // Virtual thermostat wiring test (/vt-test)
+  auto p_i = [&](const char* k, int v) {
+    int w = snprintf(buf.data() + off, space_left(), "\"%s\":%d,", k, v);
+    safe_add_offset(w);
+  };
+  p_i("vt_z2_built", (sw_relay_z2_ != nullptr) ? 1 : 0);
+  p_i("dip1", snap.dip1);      p_i("dip2", snap.dip2);       p_i("dip3", snap.dip3);
+  p_i("master_z1", snap.master_z1); p_i("master_z2", snap.master_z2);
+  p_b("vt_relay_z1", snap.vt_relay_z1);   p_b("vt_relay_z2", snap.vt_relay_z2);
+  p_b("vt_ovr_z1", snap.vt_ovr_z1);       p_b("vt_ovr_z2", snap.vt_ovr_z2);
+  p_b("vt_force_z1", snap.vt_force_z1);   p_b("vt_force_z2", snap.vt_force_z2);
+  p_b("prohibit_heat_z1", snap.prohibit_heat_z1); p_b("prohibit_heat_z2", snap.prohibit_heat_z2);
+  p_n("vt_input_z1", snap.vt_input_z1);   p_n("vt_input_z2", snap.vt_input_z2);
+  p_n("vt_left_z1", snap.vt_left_z1);     p_n("vt_left_z2", snap.vt_left_z2);
+
+  int w6 = snprintf(buf.data() + off, space_left(), "\"local_ip\":\"%s\",\"_uptime_ms\":%lu}", snap.local_ip, (unsigned long)millis());
+  safe_add_offset(w6);
+  
   flush();
   httpd_resp_send_chunk(req, nullptr, 0);
 }
@@ -983,6 +1172,8 @@ void EcodanDashboard::record_history_() {
   rec.outside     = pack_temp_(get_sensor(outside_temp_));
   rec.liquid_pipe = pack_temp_(get_sensor(liquid_pipe_temp_));
   rec.condensing  = pack_temp_(get_sensor(condensing_temp_));
+  rec.dhw         = pack_temp_(get_sensor(dhw_temp_));
+  memset(rec.reserved, 0, sizeof(rec.reserved));
   
   bool is_running = bin_state_(status_compressor_) || (get_sensor(compressor_frequency_) > 0.0f);
   bool is_thermal_active = false;
@@ -1029,12 +1220,12 @@ void EcodanDashboard::record_history_() {
   if (history_mutex_ != NULL && xSemaphoreTake(history_mutex_, pdMS_TO_TICKS(10)) == pdTRUE) {
       last_hist_prod_ = rec.prod;  // update carry-forward
       lfs_write_buf_[lfs_write_buf_count_++] = rec;
-      history_head_  = (history_head_ + 1) % MAX_MINUTES;
-      if (history_count_ < MAX_MINUTES) history_count_++;
+      history_head_  = (history_head_ + 1) % history_max_;
+      if (history_count_ < history_max_) history_count_++;
 
       if (lfs_write_buf_count_ >= LFS_FLUSH_COUNT) {
           // Snapshot for lfs_task_; compute where in the file to write
-          flush_write_pos = (history_head_ + MAX_MINUTES - LFS_FLUSH_COUNT) % MAX_MINUTES;
+          flush_write_pos = (history_head_ + history_max_ - LFS_FLUSH_COUNT) % history_max_;
           memcpy(lfs_flush_snap_, lfs_write_buf_, LFS_FLUSH_COUNT * sizeof(MinuteRecord));
           lfs_flush_snap_count_ = LFS_FLUSH_COUNT;
           lfs_flush_write_pos_  = flush_write_pos;
@@ -1050,15 +1241,13 @@ void EcodanDashboard::record_history_() {
       //ESP_LOGI(TAG, "record_history_: trigger flush lfs_trigger_");
       xSemaphoreGive(lfs_trigger_);
   }
+
+  capture_daily_perf_(ts);
 }
 
 void EcodanDashboard::handle_history_request_(AsyncWebServerRequest *request) {
   httpd_req_t *req = *request;
   
-  bool is_hourly = false;
-  if (request->hasParam("type") && request->getParam("type")->value() == "hour") {
-      is_hourly = true;
-  }
 
   // ── 1. Parse optional ?from=<unix>&to=<unix> query params ──
   uint32_t from_ts = 0, to_ts = 0;
@@ -1088,137 +1277,9 @@ void EcodanDashboard::handle_history_request_(AsyncWebServerRequest *request) {
   httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
   httpd_resp_set_hdr(req, "Connection", "close");
 
-  // Route to the appropriate helper
-  if (is_hourly) {
-      send_hourly_history_(req, from_ts, to_ts);
-  } else {
-      send_minute_history_(req, from_ts, to_ts);
-  }
-}
-
-void EcodanDashboard::send_hourly_history_(httpd_req_t *req, uint32_t from_ts, uint32_t to_ts) {
-    size_t current_h_count, current_h_head;
-    if (history_mutex_ == NULL || xSemaphoreTake(history_mutex_, pdMS_TO_TICKS(200)) != pdTRUE) {
-        httpd_resp_send_chunk(req, "[]", 2);
-        httpd_resp_send_chunk(req, nullptr, 0);
-        return;
-    }
-    current_h_count = hourly_count_;
-    current_h_head  = hourly_head_;
-    xSemaphoreGive(history_mutex_);
-
-    FILE *f = fopen(LFS_HOURLY_PATH, "rb");
-    if (!f || current_h_count == 0) {
-        if (f) fclose(f);
-        httpd_resp_send_chunk(req, "[]", 2);
-        httpd_resp_send_chunk(req, nullptr, 0);
-        return;
-    }
-
-    const size_t oldest_h = (current_h_count == MAX_HOURLY)
-                              ? current_h_head
-                              : (current_h_head + MAX_HOURLY - current_h_count) % MAX_HOURLY;
-
-    // Binary search: first record with timestamp >= from_ts
-    size_t lo = 0, hi = current_h_count;
-    if (from_ts > 0) {
-        while (lo < hi) {
-            size_t mid = (lo + hi) / 2;
-            size_t fidx = (oldest_h + mid) % MAX_HOURLY;
-            uint32_t ts = 0;
-            fseek(f, (long)(LFS_DATA_OFFSET + fidx * sizeof(HourlyRecord)), SEEK_SET);
-            fread(&ts, sizeof(uint32_t), 1, f);
-            if (ts < from_ts) lo = mid + 1; else hi = mid;
-        }
-    }
-    const size_t first_h = lo;
-
-    // Binary search: one past last record with timestamp <= to_ts
-    lo = first_h; hi = current_h_count;
-    if (to_ts > 0) {
-        while (lo < hi) {
-            size_t mid = (lo + hi) / 2;
-            size_t fidx = (oldest_h + mid) % MAX_HOURLY;
-            uint32_t ts = 0;
-            fseek(f, (long)(LFS_DATA_OFFSET + fidx * sizeof(HourlyRecord)), SEEK_SET);
-            fread(&ts, sizeof(uint32_t), 1, f);
-            if (ts <= to_ts) lo = mid + 1; else hi = mid;
-        }
-    }
-    const size_t last_h = lo;
-
-    if (httpd_resp_send_chunk(req, "[", 1) != ESP_OK) { fclose(f); return; }
-
-    constexpr size_t H_BATCH = 16;
-    auto hbatch_mem = std::unique_ptr<HourlyRecord[]>(new HourlyRecord[H_BATCH]);
-    HourlyRecord* hbatch = hbatch_mem.get();
-
-    // 2KB Output buffer
-    constexpr size_t OUT_BUF_SIZE = 2048;
-    auto out_buf = std::unique_ptr<char[]>(new char[OUT_BUF_SIZE]);
-    int out_len = 0;
-
-    auto flush_out = [&]() -> bool {
-        if (out_len <= 0) return true;
-        bool ok = (httpd_resp_send_chunk(req, out_buf.get(), out_len) == ESP_OK);
-        out_len = 0;
-        return ok;
-    };
-
-    bool first = true;
-    auto send_h_segment = [&](size_t file_pos, size_t n) -> bool {
-        if (fseek(f, (long)(LFS_DATA_OFFSET + file_pos * sizeof(HourlyRecord)), SEEK_SET) != 0)
-            return false;
-        size_t done = 0;
-        while (done < n) {
-            size_t chunk = std::min(n - done, H_BATCH);
-            size_t got   = fread(hbatch, sizeof(HourlyRecord), chunk, f);
-            for (size_t j = 0; j < got; j++) {
-                if (hbatch[j].timestamp == 0 || hbatch[j].timestamp <= 1000000000UL) continue;
-                
-                if (out_len + 200 >= OUT_BUF_SIZE) {
-                    if (!flush_out()) return false;
-                }
-
-                if (!first) out_buf.get()[out_len++] = ',';
-                first = false;
-
-                int len = snprintf(out_buf.get() + out_len, OUT_BUF_SIZE - out_len,
-                    "[%u,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d]",
-                    hbatch[j].timestamp, hbatch[j].avg_outside,
-                    hbatch[j].total_cons, hbatch[j].total_prod,
-                    hbatch[j].odin_heat_loss, hbatch[j].odin_cop,
-                    hbatch[j].odin_cost, hbatch[j].odin_solar,
-                    hbatch[j].exp_cons, hbatch[j].exp_prod,
-                    hbatch[j].exp_room_temp, hbatch[j].actual_room_temp,
-                    hbatch[j].actual_dhw_cons, hbatch[j].actual_dhw_prod,
-                    hbatch[j].actual_standby_cons, hbatch[j].price,
-                    hbatch[j].weather, hbatch[j].batt_discharge,
-                    hbatch[j].op_mode, hbatch[j].sched_base,
-                    hbatch[j].sched_min, hbatch[j].sched_max,
-                    hbatch[j].exp_solar_kwh);
-                out_len += len;
-            }
-            done += got;
-            if (got < chunk) break;
-            vTaskDelay(pdMS_TO_TICKS(2));
-        }
-        return true;
-    };
-
-    if (first_h < last_h) {
-        const size_t count    = last_h - first_h;
-        const size_t seg1_pos = (oldest_h + first_h) % MAX_HOURLY;
-        const size_t seg1_len = std::min(count, MAX_HOURLY - seg1_pos);
-        const size_t seg2_len = count - seg1_len;
-        if (!send_h_segment(seg1_pos, seg1_len)) { fclose(f); return; }
-        if (seg2_len > 0 && !send_h_segment(0, seg2_len)) { fclose(f); return; }
-    }
-
-    flush_out();
-    fclose(f);
-    httpd_resp_send_chunk(req, "]", 1);
-    httpd_resp_send_chunk(req, nullptr, 0);
+  // The minute archive is the only history this endpoint still has: the
+  // hourly ring retired with the Asgard box (see setup_lfs).
+  send_minute_history_(req, from_ts, to_ts);
 }
 
 void EcodanDashboard::send_minute_history_(httpd_req_t *req, uint32_t from_ts, uint32_t to_ts) {
@@ -1248,13 +1309,13 @@ void EcodanDashboard::send_minute_history_(httpd_req_t *req, uint32_t from_ts, u
     }
 
     auto rec_offset = [](size_t idx) -> long { return (long)(LFS_DATA_OFFSET + idx * sizeof(MinuteRecord)); };
-    const size_t oldest_idx = (current_count == MAX_MINUTES) ? current_head : (current_head + MAX_MINUTES - current_count) % MAX_MINUTES;
+    const size_t oldest_idx = (current_count == history_max_) ? current_head : (current_head + history_max_ - current_count) % history_max_;
 
     size_t lo = 0, hi = current_count;
     if (f && current_count > 0) {
         while (lo < hi) {
             size_t mid = (lo + hi) / 2;
-            size_t file_idx = (oldest_idx + mid) % MAX_MINUTES;
+            size_t file_idx = (oldest_idx + mid) % history_max_;
             uint32_t ts = 0;
             fseek(f, rec_offset(file_idx), SEEK_SET);
             fread(&ts, sizeof(uint32_t), 1, f);
@@ -1267,7 +1328,7 @@ void EcodanDashboard::send_minute_history_(httpd_req_t *req, uint32_t from_ts, u
     if (f && current_count > first_idx) {
         while (lo2 < hi2) {
             size_t mid = (lo2 + hi2) / 2;
-            size_t file_idx = (oldest_idx + mid) % MAX_MINUTES;
+            size_t file_idx = (oldest_idx + mid) % history_max_;
             uint32_t ts = 0;
             fseek(f, rec_offset(file_idx), SEEK_SET);
             fread(&ts, sizeof(uint32_t), 1, f);
@@ -1306,11 +1367,11 @@ void EcodanDashboard::send_minute_history_(httpd_req_t *req, uint32_t from_ts, u
         first = false;
 
         int len = snprintf(out_buf.get() + out_len, OUT_BUF_SIZE - out_len,
-            "[%u,%d,%d,%d,%d,%d,%d,%d,%d,%d,%u,%d,%d,%d,%d,%d]",
+            "[%lu,%d,%d,%d,%d,%d,%d,%d,%d,%d,%u,%d,%d,%d,%d,%d,%d]",
             rec.timestamp, rec.hp_feed, rec.hp_return,
             rec.z1_sp, rec.z2_sp, rec.z1_curr, rec.z2_curr,
             rec.z1_flow, rec.z2_flow, rec.freq, rec.flags,
-            rec.cons, rec.prod, rec.outside, rec.liquid_pipe, rec.condensing);
+            rec.cons, rec.prod, rec.outside, rec.liquid_pipe, rec.condensing, rec.dhw);
         
         out_len += len;
         return true;
@@ -1321,8 +1382,8 @@ void EcodanDashboard::send_minute_history_(httpd_req_t *req, uint32_t from_ts, u
         auto mbatch_mem = std::unique_ptr<MinuteRecord[]>(new MinuteRecord[M_BATCH]);
         MinuteRecord* mbatch = mbatch_mem.get();
         const size_t count    = last_idx - first_idx;
-        const size_t seg1_pos = (oldest_idx + first_idx) % MAX_MINUTES;
-        const size_t seg1_len = std::min(count, MAX_MINUTES - seg1_pos);
+        const size_t seg1_pos = (oldest_idx + first_idx) % history_max_;
+        const size_t seg1_len = std::min(count, history_max_ - seg1_pos);
         const size_t seg2_len = count - seg1_len;
 
         auto read_m_segment = [&](size_t file_pos, size_t n, size_t logical_base) -> bool {
@@ -1359,430 +1420,145 @@ void EcodanDashboard::send_minute_history_(httpd_req_t *req, uint32_t from_ts, u
     httpd_resp_send_chunk(req, nullptr, 0);
 }
 
-int EcodanDashboard::get_current_ecodan_day() {
-    if (this->ecodan_ == nullptr) return -1;
-    time_t ts = this->ecodan_->get_status().timestamp();
-    if (ts == -1) return -1;
-    struct tm t;
-    localtime_r(&ts, &t);
-    return t.tm_yday;
-}
 
-void EcodanDashboard::align_odin_day_(int current_day) {
-    // Only abort on invalid incoming days
-    if (current_day < 1 || current_day > 366) return;
+void EcodanDashboard::capture_daily_perf_(time_t ts) {
+  struct tm dt{};
+  localtime_r(&ts, &dt);
+  const int32_t day_key = dt.tm_year * 366 + dt.tm_yday;
+  const int secs_today = dt.tm_hour * 3600 + dt.tm_min * 60 + dt.tm_sec;
 
-    // If the cache is empty/new, initialize the day tracker and exit safely.
-    if (this->odin_stored_day_ < 1) {
-        ESP_LOGI(TAG, "[align_odin_day_] Initializing odin_stored_day_ to %d", current_day);
-        this->odin_stored_day_ = current_day;
-        return;
+  auto get = [](sensor::Sensor *s) -> float {
+    return (s && s->has_state() && !std::isnan(s->state)) ? s->state : NAN;
+  };
+  const float v[6] = { get(heating_consumed_), get(heating_produced_),
+                       get(cooling_consumed_), get(cooling_produced_),
+                       get(dhw_consumed_),     get(dhw_delivered_) };
+  bool any_valid = false;
+  for (float x : v) if (!std::isnan(x)) any_valid = true;
+  if (!any_valid) return;
+
+  auto value_or = [](float x) -> float { return std::isnan(x) ? 0.0f : std::max(x, 0.0f); };
+
+  if (last_perf_day_ < 0) {
+    last_perf_day_ = day_key;
+    for (int i = 0; i < 6; i++) perf_day_total_[i] = value_or(v[i]);
+    return;
+  }
+
+  if (perf_pending_) {
+    float tot_cand = 0.0f, tot_v = 0.0f;
+    for (int i = 0; i < 6; i++) { tot_cand += perf_cand_[i]; tot_v += value_or(v[i]); }
+    const bool dropped  = (tot_v + 0.05f < tot_cand);
+    const bool quiet    = (tot_cand < 0.2f && tot_v < 0.2f);
+    const bool too_late = (millis() - perf_pending_since_ > 6u * 3600u * 1000u);
+    if (!dropped && !quiet && !too_late) {
+      for (int i = 0; i < 6; i++)
+        if (!std::isnan(v[i])) perf_cand_[i] = std::max(perf_cand_[i], value_or(v[i]));
+      return;
     }
 
-    if (current_day != this->odin_stored_day_) {
-        int day_delta = current_day - this->odin_stored_day_;
-        
-        // Handle year wrap-around cleanly
-        if (day_delta < -300) day_delta += 365;
-        if (day_delta > 300) day_delta -= 365;
+    DailyPerfRecord rec{};
+    rec.day_ts = perf_pending_day_ts_;
+    memcpy(rec.values, perf_cand_, sizeof(rec.values));
 
-        // Ignore delayed YAML updates that try to pull the day backwards
-        if (day_delta < 0) return;
-
-        // Check for normal +1 day progression (or year wrap-around)
-        if (day_delta > 0 && day_delta < 3) {
-            ESP_LOGI(TAG, "[align_odin_day_] ODIN day transition (%d -> %d): shifting 72h window", this->odin_stored_day_, current_day);
-            auto shift_arr = [](std::vector<float>& v, float fill_val) {
-                if (v.size() != 72) return;
-                // Shift today and tomorrow -> yesterday and today
-                for (int i = 0; i < 48; i++) v[i] = v[i + 24];
-                // Clear the new tomorrow
-                for (int i = 48; i < 72; i++) v[i] = fill_val;
-            };
-            
-            for (int d = 0; d < day_delta; d++) {
-                shift_arr(this->odin_expected_end_temp_, NAN);
-                shift_arr(this->odin_energy_, NAN);
-                shift_arr(this->odin_production_, NAN);
-                shift_arr(this->odin_expected_temp_, NAN);
-                shift_arr(this->odin_cost_, NAN);
-                shift_arr(this->odin_battery_discharge_, 0.0f);
-                shift_arr(this->odin_sched_base_, 0.0f);
-                shift_arr(this->odin_sched_min_, 0.0f);
-                shift_arr(this->odin_sched_max_, 0.0f);
-                shift_arr(this->odin_weather_, 0.0f);
-                shift_arr(this->odin_solar_, 0.0f);
-                shift_arr(this->odin_prices_, 0.0f);
-                shift_arr(this->odin_operation_mode_, 0.0f);
-                
-                shift_arr(this->odin_actual_dhw_cons_, NAN);
-                shift_arr(this->odin_actual_dhw_prod_, NAN);
-                shift_arr(this->odin_actual_cons_, NAN);
-                shift_arr(this->odin_actual_prod_, NAN);
-                shift_arr(this->odin_actual_room_, NAN);
-                shift_arr(this->odin_actual_standby_cons_, NAN);
-            }
-        } else {
-            // Massive jump (e.g. device was off for days). Clear stale actuals.
-            ESP_LOGI(TAG, "ODIN day jump (%d -> %d): clearing old actuals", this->odin_stored_day_, current_day);
-            this->odin_actual_dhw_cons_.assign(72, NAN);
-            this->odin_actual_dhw_prod_.assign(72, NAN);
-            this->odin_actual_cons_.assign(72, NAN);
-            this->odin_actual_prod_.assign(72, NAN);
-            this->odin_actual_room_.assign(72, NAN);
-            this->odin_actual_standby_cons_.assign(72, NAN);
+    bool wrote = false;
+    if (history_mutex_ != NULL &&
+        xSemaphoreTake(history_mutex_, pdMS_TO_TICKS(200)) == pdTRUE) {
+      const size_t pos = daily_head_ % daily_max_;
+      daily_head_ = (daily_head_ + 1) % daily_max_;
+      if (daily_count_ < daily_max_) daily_count_++;
+      FILE *f = fopen(LFS_DAILY_PATH, "r+b");
+      if (f != nullptr) {
+        fseek(f, LFS_DATA_OFFSET + pos * sizeof(rec), SEEK_SET);
+        wrote = (fwrite(&rec, sizeof(rec), 1, f) == 1);
+        if (wrote) {
+          CircularFileHeader hdr{};
+          fseek(f, 0, SEEK_SET);
+          if (fread(&hdr, sizeof(hdr), 1, f) == 1) {
+            hdr.head  = (uint32_t)daily_head_;
+            hdr.count = (uint32_t)daily_count_;
+            fseek(f, 0, SEEK_SET);
+            fwrite(&hdr, sizeof(hdr), 1, f);
+          }
         }
-        
-        this->odin_stored_day_ = current_day;
-        this->odin_lfs_dirty_ = true;
+        fclose(f);
+      }
+      xSemaphoreGive(history_mutex_);
     }
+    ESP_LOGI(TAG, "daily perf %s (%s): h %.1f/%.1f c %.1f/%.1f dhw %.1f/%.1f kWh",
+             wrote ? "stored" : "LOST",
+             dropped ? "reset seen" : (quiet ? "quiet day" : "6h cap"),
+             rec.values[0], rec.values[1], rec.values[2],
+             rec.values[3], rec.values[4], rec.values[5]);
+
+    perf_pending_ = false;
+    last_perf_day_ = day_key;
+    for (int i = 0; i < 6; i++) perf_day_total_[i] = value_or(v[i]);
+    return;
+  }
+
+  if (day_key == last_perf_day_) {
+    for (int i = 0; i < 6; i++)
+      if (!std::isnan(v[i])) perf_day_total_[i] = std::max(perf_day_total_[i], value_or(v[i]));
+    return;
+  }
+
+  for (int i = 0; i < 6; i++) perf_cand_[i] = value_or(perf_day_total_[i]);
+  perf_pending_day_ts_ = (uint32_t)(ts - secs_today - 86400);
+  perf_pending_since_ = millis();
+  perf_pending_ = true;
+  ESP_LOGI(TAG, "daily perf: date rolled over, watching for yesterday's final totals");
 }
 
-void EcodanDashboard::sync_odin_day() {
-    if (snapshot_mutex_ == NULL || xSemaphoreTake(snapshot_mutex_, pdMS_TO_TICKS(100)) != pdTRUE) return;
-
-    if (!this->odin_data_ready_) {
-        xSemaphoreGive(snapshot_mutex_);
-        return;
-    }
-
-    align_odin_day_(this->get_current_ecodan_day());
-
-    xSemaphoreGive(snapshot_mutex_);
-}
-
-void EcodanDashboard::update_actual_data(int hour, int day, float actual_cons_kwh, float actual_prod_kwh, float dhw_cons, float dhw_prod, float actual_room_temp, float standby_cons) {
-    if (snapshot_mutex_ == NULL || xSemaphoreTake(snapshot_mutex_, pdMS_TO_TICKS(100)) != pdTRUE) return;
-
-    if (!this->odin_data_ready_) {
-        xSemaphoreGive(snapshot_mutex_);
-        return;
-    }
-    this->ensure_odin_vectors_();
-
-    if (!std::isnan(actual_cons_kwh)) {
-        if (std::isnan(dhw_cons)) dhw_cons = 0.0f;
-        if (std::isnan(standby_cons)) standby_cons = 0.0f;
-    }
-    if (!std::isnan(actual_prod_kwh)) {
-        if (std::isnan(dhw_prod)) dhw_prod = 0.0f;
-    }
-    
-    // Ensure the 72h window is properly aligned to the day this actual data
-    // belongs to BEFORE we update arrays.
-    align_odin_day_(day);
-
-    // Resolve which 24h block this hour belongs to. Day-rollover timing means
-    // this call's `day` may already be yesterday relative to odin_stored_day_
-    int day_delta = day - this->odin_stored_day_;
-    if (day_delta < -300) day_delta += 365; // year wrap
-    if (day_delta > 300)  day_delta -= 365;
-
-    int day_offset;
-    if (day_delta == 0)  day_offset = 24;       // today
-    else if (day_delta == -1) day_offset = 0;   // yesterday
-    else if (day_delta == 1)  day_offset = 48;  // tomorrow (shouldn't normally happen, but handle it)
-    else {
-        ESP_LOGW(TAG, "update_actual_data: day %d is too far from odin_stored_day_ %d (delta=%d), dropping actual for hour %d",
-                 day, this->odin_stored_day_, day_delta, hour);
-        xSemaphoreGive(snapshot_mutex_);
-        return;
-    }
-
-    int target_idx = day_offset + hour;
-    float hour_cost = NAN, hour_solar = NAN;
-    float exp_cons = NAN, exp_prod = NAN, exp_room = NAN, price = NAN;
-    float weather = NAN, batt_dis = NAN, op_mode = NAN;
-    float s_base = NAN, s_min = NAN, s_max = NAN;
-
-    if (target_idx >= 0 && target_idx < 72) {
-        this->odin_actual_cons_[target_idx] = actual_cons_kwh;
-        this->odin_actual_prod_[target_idx] = actual_prod_kwh;
-        this->odin_actual_dhw_cons_[target_idx] = dhw_cons;
-        this->odin_actual_dhw_prod_[target_idx] = dhw_prod;
-        this->odin_actual_room_[target_idx] = actual_room_temp;
-        this->odin_actual_standby_cons_[target_idx] = standby_cons;
-
-        if (this->odin_operation_mode_.size() == 72) {
-            float real_mode = 0.0f; // Default OFF (0) / Standby
-            if (!std::isnan(dhw_cons) && dhw_cons > 0.03f) {
-                real_mode = 1.0f; // DHW / Legionella
-            }
-            else if (!std::isnan(actual_cons_kwh) && actual_cons_kwh > 0.05f) {
-                float inst_mode = (operation_mode_ && operation_mode_->has_state()) ? operation_mode_->state : NAN;
-
-                // Modes: 1=DHW, 2=Heat, 3=Cool, 6=Legionella
-                if (inst_mode == 6.0f || inst_mode == 1.0f) {
-                    real_mode = 1.0f; // Legionella / DHW fallback
-                } else if (inst_mode == 3.0f) {
-                    real_mode = 3.0f;
-                } else {
-                    // inst_mode may have reverted to heating/standby mid-hour because
-                    // prohibit stopped cooling before the hour boundary.
-                    float planned_mode = this->odin_operation_mode_[target_idx];
-                    real_mode = (planned_mode == 3.0f) ? 3.0f : 2.0f;
-                }
-            }
-            this->odin_operation_mode_[target_idx] = real_mode;
-        }
-
-        // Extract planned data for this specific hour
-        if (this->odin_cost_.size() == 72) hour_cost = this->odin_cost_[target_idx];
-        if (this->odin_solar_.size() == 72) hour_solar = this->odin_solar_[target_idx];
-        if (this->odin_energy_.size() == 72) exp_cons = this->odin_energy_[target_idx];
-        if (this->odin_production_.size() == 72) exp_prod = this->odin_production_[target_idx];
-        if (this->odin_expected_temp_.size() == 72) exp_room = this->odin_expected_temp_[target_idx];
-        if (this->odin_prices_.size() == 72) price = this->odin_prices_[target_idx];
-        if (this->odin_weather_.size() == 72) weather = this->odin_weather_[target_idx];
-        if (this->odin_battery_discharge_.size() == 72) batt_dis = this->odin_battery_discharge_[target_idx];
-        if (this->odin_operation_mode_.size() == 72) op_mode = this->odin_operation_mode_[target_idx];
-        if (this->odin_sched_base_.size() == 72) s_base = this->odin_sched_base_[target_idx];
-        if (this->odin_sched_min_.size() == 72) s_min = this->odin_sched_min_[target_idx];
-        if (this->odin_sched_max_.size() == 72) s_max = this->odin_sched_max_[target_idx];
-    }
-
-    // --- Create and Append Hourly Record (The Odin Historical Data) ---
-    auto pack = [](float v, float scale) -> int16_t {
-        if (std::isnan(v)) return -32768;
-        float s = v * scale;
-        if (s > 32767.0f) return 32767;
-        if (s < -32767.0f) return -32767;
-        return static_cast<int16_t>(s);
-    };
-
-    auto ts = this->timestamp();
-    if (ts == -1) {
-        ESP_LOGI(TAG, "update_actual_data: no valid timestamp");
-        xSemaphoreGive(snapshot_mutex_);
-        return;
-    }
-
-    HourlyRecord hr{};
-    hr.timestamp = ts;
-    hr.avg_outside = pack_temp_(outside_temp_ && outside_temp_->has_state() ? outside_temp_->state : NAN);
-    hr.total_cons = pack(actual_cons_kwh, 100.0f);
-    hr.total_prod = pack(actual_prod_kwh, 100.0f);
-    
-    // Global solver stats
-    hr.odin_heat_loss = pack(last_run_stats_.heat_loss, 100.0f);
-    hr.odin_cop = pack(last_run_stats_.base_cop, 100.0f);
-    
-    // Extracted hour-specific data
-    hr.odin_cost = pack(hour_cost, 100.0f);
-    hr.odin_solar = pack(hour_solar, 10.0f);
-    hr.exp_cons = pack(exp_cons, 100.0f);
-    hr.exp_prod = pack(exp_prod, 100.0f);
-    hr.exp_room_temp = pack(exp_room, 100.0f);
-    hr.actual_room_temp = pack(actual_room_temp, 100.0f);
-    hr.actual_dhw_cons = pack(dhw_cons, 100.0f);
-    hr.actual_dhw_prod = pack(dhw_prod, 100.0f);
-    hr.actual_standby_cons = pack(standby_cons, 100.0f);
-    hr.price = pack(price, 10000.0f); // High precision for small EUR/kWh values
-    hr.weather = pack(weather, 100.0f);
-    hr.batt_discharge = pack(batt_dis, 100.0f);
-    hr.op_mode = pack(op_mode, 1.0f);
-    hr.sched_base = pack(s_base, 100.0f);
-    hr.sched_min = pack(s_min, 100.0f);
-    hr.sched_max = pack(s_max, 100.0f);
-
-    {
-        float exp_solar_kwh = NAN;
-        if (!std::isnan(hour_solar) && last_run_stats_.used_solar_kwp > 0.0f) {
-            exp_solar_kwh = (hour_solar / 1000.0f)
-                            * last_run_stats_.used_solar_kwp
-                            * last_run_stats_.used_solar_correction;
-        }
-        hr.exp_solar_kwh = pack(exp_solar_kwh, 100.0f);
-    }
-
-    memset(hr.reserved, 0, sizeof(hr.reserved));
-
-    xSemaphoreGive(snapshot_mutex_);
-
-    record_hourly_data(hr);
-    // odin_lfs_dirty_ intentionally NOT set here: actual-data slots are small deltas
-    // that will be captured in the next regular flush triggered by store_odin_data.
-    // Setting it here caused a spurious second LFS write ~5min after every solver run.
-}
-
-void EcodanDashboard::store_odin_data(int current_hour, int current_day,
-                                      const std::vector<float>& expected_end_temp,
-                                      const std::vector<float>& energy,
-                                      const std::vector<float>& production,
-                                      const std::vector<float>& exp_temp,
-                                      const std::vector<float>& cost,
-                                      const std::vector<float>& battery_discharge,
-                                      const std::vector<float>& sched_base,
-                                      const std::vector<float>& sched_min,
-                                      const std::vector<float>& sched_max,
-                                      const std::vector<float>& weather,
-                                      const std::vector<float>& solar,
-                                      const std::vector<float>& prices,
-                                      const std::vector<float>& op_mode,
-                                      const LastRunStats& run_stats) {
-    if (current_hour < 0) return;
-
-    if (this->snapshot_mutex_ == NULL ||
-        xSemaphoreTake(this->snapshot_mutex_, pdMS_TO_TICKS(100)) != pdTRUE) {
-        ESP_LOGW(TAG, "Failed to acquire snapshot mutex during ODIN store.");
-        return;
-    }
-
-    this->ensure_odin_vectors_();
-
-    if (!this->odin_data_ready_) {
-        this->odin_data_ready_ = true;
-        this->odin_stored_day_ = current_day;
-    }
-
-    // 1. Shift the arrays if the day has changed since the last update
-    align_odin_day_(current_day);
-    
-    // 2. Unified Data Update
-    for (int i = 0; i < 48; i++) {
-        int target_idx = 24 + i;   // offset into 72-slot window
-
-        // Static data (always overwrite — comes from fresh forecast)
-        if (i < (int)sched_base.size() && !std::isnan(sched_base[i]))  this->odin_sched_base_[target_idx] = sched_base[i];
-        if (i < (int)sched_min.size()  && !std::isnan(sched_min[i]))   this->odin_sched_min_[target_idx]  = sched_min[i];
-        if (i < (int)sched_max.size()  && !std::isnan(sched_max[i]))   this->odin_sched_max_[target_idx]  = sched_max[i];
-        if (i < (int)weather.size()    && !std::isnan(weather[i]))     this->odin_weather_[target_idx]    = weather[i];
-        if (i < (int)solar.size()      && !std::isnan(solar[i]))       this->odin_solar_[target_idx]      = solar[i];
-        if (i < (int)prices.size()     && !std::isnan(prices[i]))      this->odin_prices_[target_idx]     = prices[i];
-
-        // Calculated data (only overwrite future hours or empty slots to protect "past" history)
-        bool is_empty_slot = std::isnan(this->odin_production_[target_idx]);
-
-        if (i > current_hour || (i == current_hour && is_empty_slot)) {
-            if (i < (int)energy.size()     && !std::isnan(energy[i]))      this->odin_energy_[target_idx]            = energy[i];
-            if (i < (int)production.size() && !std::isnan(production[i]))  this->odin_production_[target_idx]        = production[i];
-            if (i < (int)cost.size()       && !std::isnan(cost[i]))        this->odin_cost_[target_idx]              = cost[i];
-            if (i < (int)battery_discharge.size() && !std::isnan(battery_discharge[i])) this->odin_battery_discharge_[target_idx] = battery_discharge[i];
-            if (i < (int)op_mode.size()    && !std::isnan(op_mode[i]))     this->odin_operation_mode_[target_idx]    = op_mode[i];
-            if (i < (int)exp_temp.size()   && !std::isnan(exp_temp[i]))    this->odin_expected_temp_[target_idx]     = exp_temp[i];
-            if (i < (int)expected_end_temp.size() && !std::isnan(expected_end_temp[i])) this->odin_expected_end_temp_[target_idx] = expected_end_temp[i];
-        }
-    }
-
-    this->last_run_stats_ = run_stats;
-
-    xSemaphoreGive(this->snapshot_mutex_);
-    ESP_LOGI(TAG, "ODIN arrays stored (hour=%d, day=%d, odin_stored_day=%d)", current_hour, current_day, this->odin_stored_day_);
-    this->odin_lfs_dirty_ = true;
-}
-
-void EcodanDashboard::handle_odin_request_(AsyncWebServerRequest *request) {
-  constexpr int JSON_BUFFER_SIZE = 4096;
-  constexpr size_t ODIN_HOURS = 72;
-
+void EcodanDashboard::handle_daily_request_(AsyncWebServerRequest *request) {
   httpd_req_t *req = *request;
   httpd_resp_set_status(req, "200 OK");
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
   httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
-  httpd_resp_set_hdr(req, "Connection", "close");
 
-  bool is_ready = false;
-  if (snapshot_mutex_ != NULL && xSemaphoreTake(snapshot_mutex_, pdMS_TO_TICKS(100)) == pdTRUE) {
-      is_ready = this->odin_data_ready_;
-      xSemaphoreGive(snapshot_mutex_);
+  DailyPerfRecord recs[MAX_DAILY];
+  size_t head = 0, count = 0;
+  const size_t max = daily_max_;
+  if (history_mutex_ != NULL &&
+      xSemaphoreTake(history_mutex_, pdMS_TO_TICKS(200)) == pdTRUE) {
+    head = daily_head_; count = daily_count_;
+    xSemaphoreGive(history_mutex_);
+  }
+  if (count > 0) {
+    FILE *f = fopen(LFS_DAILY_PATH, "rb");
+    if (f == nullptr) {
+      count = 0;
+    } else {
+      const size_t start = (head + max - count) % max;
+      const size_t first = std::min(count, max - start);
+      fseek(f, LFS_DATA_OFFSET + start * sizeof(DailyPerfRecord), SEEK_SET);
+      size_t got = fread(recs, sizeof(DailyPerfRecord), first, f);
+      if (count > first) {
+        fseek(f, LFS_DATA_OFFSET, SEEK_SET);
+        got += fread(recs + first, sizeof(DailyPerfRecord), count - first, f);
+      }
+      fclose(f);
+      count = got;
+    }
   }
 
-  if (!is_ready) {
-      httpd_resp_send_chunk(req, "{\"success\":false}", 17);
-      httpd_resp_send_chunk(req, nullptr, 0);
-      return;
+  std::string out = "[";
+  char buf[160];
+  for (size_t i = 0; i < count; i++) {
+    time_t t = (time_t)recs[i].day_ts;
+    struct tm dt{};
+    localtime_r(&t, &dt);
+    snprintf(buf, sizeof(buf),
+             "{\"d\":\"%04d-%02d-%02d\",\"hc\":%.1f,\"hp\":%.1f,\"cc\":%.1f,\"cp\":%.1f,\"dc\":%.1f,\"dp\":%.1f}",
+             1900 + dt.tm_year, 1 + dt.tm_mon, dt.tm_mday,
+             recs[i].values[0], recs[i].values[1], recs[i].values[2],
+             recs[i].values[3], recs[i].values[4], recs[i].values[5]);
+    out += buf;
+    if (i + 1 < count) out += ",";
   }
-
-  if (httpd_resp_send_chunk(req, "{\"success\":true,", 16) != ESP_OK) return;
-
-  // pre allocate buffer
-  std::vector<char> buffer_vec(JSON_BUFFER_SIZE);
-  char* json_buf = buffer_vec.data();
-
-  // Heap-allocate the snapshot array (19 × 72 floats = ~5.5 KB — too large for the task stack).
-  constexpr int ODIN_ARRAY_COUNT = 19;
-  struct OdinSnapshotData { float arrs[ODIN_ARRAY_COUNT][ODIN_HOURS]; };
-  auto all_arrs_ptr = std::unique_ptr<OdinSnapshotData>(new OdinSnapshotData());
-  auto& all_arrs = all_arrs_ptr->arrs;
-
-  // Copy all ODIN arrays in a single mutex acquisition using the canonical map.
-  auto map = odin_array_map_();
-  bool arr_valid[ODIN_ARRAY_COUNT] = {};
-
-  {
-      if (snapshot_mutex_ != NULL && xSemaphoreTake(snapshot_mutex_, pdMS_TO_TICKS(100)) == pdTRUE) {
-          for (int k = 0; k < ODIN_ARRAY_COUNT; k++) {
-              if (map[k].vec->size() == ODIN_HOURS) {
-                  memcpy(all_arrs[k], map[k].vec->data(), ODIN_HOURS * sizeof(float));
-                  arr_valid[k] = true;
-              }
-          }
-          xSemaphoreGive(snapshot_mutex_);
-      }
-  }
-
-  // Helper: serialise one pre-copied array into json_buf and send as a chunk.
-  auto send_arr_chunk = [&](int k, const char* name) __attribute__((noinline)) -> bool {
-      if (!arr_valid[k]) return true; // skip silently; array had wrong size
-
-      int offset = snprintf(json_buf, JSON_BUFFER_SIZE, "\"%s\":[", name);
-      for (size_t i = 0; i < ODIN_HOURS; i++) {
-          int space_left = (JSON_BUFFER_SIZE > offset) ? (JSON_BUFFER_SIZE - offset) : 0;
-          if (std::isnan(all_arrs[k][i])) {
-              offset += snprintf(json_buf + offset, space_left, "null");
-          } else {
-              offset += snprintf(json_buf + offset, space_left, "%.2f", all_arrs[k][i]);
-          }
-          space_left = (JSON_BUFFER_SIZE > offset) ? (JSON_BUFFER_SIZE - offset) : 0;
-          if (i < ODIN_HOURS - 1) offset += snprintf(json_buf + offset, space_left, ",");
-      }
-      int space_left = (JSON_BUFFER_SIZE > offset) ? (JSON_BUFFER_SIZE - offset) : 0;
-      offset += snprintf(json_buf + offset, space_left, "],"); // always comma; stats block follows
-      if (offset >= JSON_BUFFER_SIZE) offset = JSON_BUFFER_SIZE - 1;
-      return (httpd_resp_send_chunk(req, json_buf, offset) == ESP_OK);
-  };
-
-  bool success = true;
-  for (int k = 0; k < ODIN_ARRAY_COUNT && success; k++)
-      success = send_arr_chunk(k, map[k].name);
-
-  if (success) {
-      LastRunStats stats;
-      if (snapshot_mutex_ != NULL && xSemaphoreTake(snapshot_mutex_, pdMS_TO_TICKS(100)) == pdTRUE) {
-          stats = this->last_run_stats_;
-          xSemaphoreGive(snapshot_mutex_);
-      }
-
-      int offset = snprintf(json_buf, JSON_BUFFER_SIZE,
-          "\"current_hour\":%d,"
-          "\"today_start_index\":24,"
-          "\"last_run\":{\"execution_ms\":%u,\"evaluated_nodes\":%u,\"bidding_zone\":\"%s\",\"heat_loss\":%.3f,\"base_cop\":%.2f,"
-          "\"thermal_mass\":%.1f,\"exp_consumption\":%.2f,\"exp_production\":%.2f,"
-          "\"exp_solar\":%.2f,\"exp_solar_total\":%.2f,\"used_solar_kwp\":%.2f,"
-          "\"used_solar_correction\":%.3f,\"used_battery_soc_kwh\":%.2f,\"total_cost\":%.4f}}",
-          stats.current_hour,
-          stats.execution_ms,
-          stats.evaluated_nodes,
-          stats.bidding_zone.c_str(),
-          stats.heat_loss,
-          stats.base_cop,
-          stats.thermal_mass,
-          stats.exp_consumption,
-          stats.exp_production,
-          stats.exp_solar,
-          stats.exp_solar_total,
-          stats.used_solar_kwp,
-          stats.used_solar_correction,
-          stats.used_battery_soc_kwh,
-          stats.total_cost);
-
-      if (offset > 0 && offset < JSON_BUFFER_SIZE) {
-          httpd_resp_send_chunk(req, json_buf, offset);
-      }
-  }
-
-  httpd_resp_send_chunk(req, nullptr, 0);
+  out += "]";
+  httpd_resp_send(req, out.c_str(), out.size());
 }
 
 }  // namespace asgard_dashboard

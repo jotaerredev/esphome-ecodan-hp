@@ -40,6 +40,15 @@ namespace ecodan
         );
     }
 
+    void EcodanHeatpump::on_shutdown() {
+        this->io_pause_.store(true);
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+        while (!this->io_paused_ack_.load() && std::chrono::steady_clock::now() < deadline)
+            vTaskDelay(pdMS_TO_TICKS(2));
+        if (!this->io_paused_ack_.load())
+            ESP_LOGW(TAG, "on_shutdown: serial_io_task did not acknowledge pause in time");
+    }
+
 
     void EcodanHeatpump::publish_state(const std::string& sensorKey, float sensorValue) {
         auto sensor_it = sensors.find(sensorKey);
@@ -107,9 +116,9 @@ namespace ecodan
                 ESP_LOGI(TAG, "Proxy UART not configured for 2400/9600 8E1. This may not work...");
             }
         }
-        else if (!is_connected()){
+
+        if (!is_connected())
             begin_connect();
-        }
 
         return true;
     }
@@ -117,6 +126,24 @@ namespace ecodan
     void EcodanHeatpump::loop()
     {
         static auto last_response = std::chrono::steady_clock::now();
+
+#if defined(USE_MDNS) && defined(USE_ESP32)
+        static bool mdns_alias_applied = false;
+        if (!mdns_alias_applied) {
+            mdns_alias_applied = true;
+            static constexpr size_t MAC_SUFFIX_LEN = 7;  // '-' plus 6 hex characters
+            auto name = App.get_name();
+            if (App.is_name_add_mac_suffix_enabled() && name.size() > MAC_SUFFIX_LEN) {
+                size_t len = name.size() - MAC_SUFFIX_LEN;
+                char alias[64];
+                if (len < sizeof(alias)) {
+                    memcpy(alias, name.c_str(), len);
+                    alias[len] = '\0';
+                    mdns_hostname_set(alias);
+                }
+            }
+        }
+#endif
 
         static Message received_message;
         // Get messages from queue
@@ -139,30 +166,31 @@ namespace ecodan
     {        
         if (!is_connected() && uart_)
         {
-            if (proxy_available()) {
-                // re-use previous connect
-                dispatch_next_cmd();
-            }
-            else {
-                static auto last_attempt = std::chrono::steady_clock::now();
-                auto now = std::chrono::steady_clock::now();
-                if (now - last_attempt > std::chrono::seconds(5))
+            // We always (re)establish our own connection to the heatpump,
+            // whether or not a proxy slave is present
+            static auto last_attempt = std::chrono::steady_clock::now();
+            auto now = std::chrono::steady_clock::now();
+            if (now - last_attempt > std::chrono::seconds(5))
+            {
+                last_attempt = now;
+                if (!begin_connect())
                 {
-                    last_attempt = now;
-                    if (!begin_connect())
-                    {
-                        ESP_LOGI(TAG, "Failed to start heatpump connection proceedure...");
-                    }
-                }    
+                    ESP_LOGI(TAG, "Failed to start heatpump connection proceedure...");
+                }
+            }
+            if (proxy_available())
+            {
+                // While the slave owns status polling our queue and the
+                // service code scheduler must keep running; both self-gate
+                // on the shadow connection (serial cache activity).
+                dispatch_next_cmd();
+                dispatch_next_status_cmd();
             }
         }
         else if (is_connected())
         {
             dispatch_next_cmd();
-            if (!dispatch_next_status_cmd())
-            {
-                ESP_LOGI(TAG, "Failed to begin heatpump status update!");
-            }
+            dispatch_next_status_cmd();
         }
     }
 

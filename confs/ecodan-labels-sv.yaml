@@ -25,7 +25,7 @@ substitutions:
   version: ESP version
   led_brightness: LED ljusstyrka
   led_switch: LED
-  heatpump_switch_regular_dhw: Normalt varmvatten
+  heatpump_button_regular_dhw: Normalt varmvatten
   heatpump_switch_force_dhw: Tvinga varmvatten
   heatpump_switch_power_mode: Värmepump
   heatpump_switch_holiday: Semesterläge kontroll
@@ -110,6 +110,7 @@ substitutions:
   status_water_pump: Vattenpump status
   status_water_pump_2: Vattenpump 2 status
   status_water_pump_3: Vattenpump 3 status
+  status_water_pump_4: Vattenpump 4 status
   status_mixing_valve: Blandningsventil status
   mixing_valve_step: Blandningsventil steg
   status_multi_zone: Multi-zon status
@@ -132,10 +133,11 @@ substitutions:
   status_short_cycle_lockout: 'Kort cykel: Låst'
   minimum_compressor_on_time: 'Kort cykel: Min drifttid'
   lockout_duration: 'Kort cykel: Låstid (min)'
+  lockout_strategy: 'Kort cykel: Låsstrategi'
+  lockout_strategy_option_server_control: 'Serverkontroll'
+  lockout_strategy_option_flow_control: 'Flödeskontroll'
   short_cycle_mitigation_button: 'Kort cykel: Avbryt lås'
   predictive_short_cycle_control_enabled: 'Kort cykel: Förebyggande Skydd'
-  predictive_short_cycle_high_delta_time_window: 'Kort cykel: Hög Deltavaraktighet'
-  predictive_short_cycle_high_delta_threshold: 'Kort cykel: Hög Deltatröskel'
   status_predictive_boost_active: 'Kort cykel: Prediktiv Boost Aktiv'
   auto_adaptive_control_enabled: 'Autoadaptiv: Styrning'
   maximum_heating_flow_temp: 'Autoadaptiv: Max. Framledningstemp. Värme'
@@ -165,30 +167,20 @@ substitutions:
   pump_feedback_status: 'Status Pumpåterkoppling'
   master_thermostat: 'Huvudrumsgivare'
 
-  solver_kwh_meter_feedback_source: "Källa för energimätare"
-  solver_kwh_meter_option_internal: "Intern energimätare"
-  solver_kwh_meter_feedback: "kWh-mätare återkoppling"
 
-  solver_dhw_mode: Solver varmvattenläge
-  solver_dhw_mode_option_regular: Normalt
-  solver_dhw_mode_option_forced: Tvingat
 
   asgard_vt_temp_sensor_source: 'Källa Virtuell Termostat'
 
-  sw_use_solver: "Aktivera dynamisk kostnadsberäknare"
-  bin_solver_connected: "Beräknare onlinestatus"
-  num_raw_heat_produced: "Rå producerad värme (kWh)"
-  num_raw_elec_consumed: "Rå förbrukad el (kWh)"
-  num_raw_runtime_hours: "Rå drifttid (Timmar)"
-  num_raw_avg_outside_temp: "Rå genomsnittlig utetemp. (°C)"
-  num_raw_avg_room_temp: "Rå genomsnittlig rumstemp. (°C)"
-  num_raw_delta_room_temp: "Rå delta rumstemp. (°C)"
-  num_battery_soc_kwh: "Batteri SoC (kWh)"
-  num_battery_max_discharge_kw: "Max. batteriurladdning (kW)"
-  num_raw_hl_tm_product: "Rå HL×TM-produkt"
-  num_raw_solar_factor: "Passiv solvärmefaktor"
+  solver_kwh_meter_feedback: "kWh-mätare återkoppling"
+  solver_kwh_meter_option_internal: "Intern energimätare"
+  solver_kwh_meter_feedback_source: "Källa för energimätare"
 
-  num_raw_cool_produced: "Producerad kyla (Rådata)"
-  num_raw_cool_elec_consumed: "Elförbrukning kyla (Rådata)"
-  num_raw_cool_runtime_hours: "Drifttid kyla (Rådata)"
-  num_raw_cool_avg_outside_temp: "Genomsnittlig utetemp. kyla (Rådata)"
+
+  # oil return boost
+  oil_return_enabled: "Oljeretur: Boost På"
+  oil_return_low_freq: "Oljeretur: Tröskel Låg Varvtal"
+  oil_return_low_hours: "Oljeretur: Timmar Låg Varvtal"
+  oil_return_duration_min: "Oljeretur: Boost-tid"
+  oil_return_flow_delta_k: "Oljeretur: Flödesökning"
+  oil_return_low_speed_hours: "Oljeretur: Total Låg Varvtal"
+  status_oil_return_active: "Oljeretur: Boost Aktiv"

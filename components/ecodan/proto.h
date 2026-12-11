@@ -1,4 +1,6 @@
 #pragma once
+#include <cstdint>
+#include <cstring>
 #include <string>
 
 namespace esphome {
@@ -244,6 +246,12 @@ namespace ecodan
         bool verify_header()
         {
             if (!has_valid_sync_byte())
+                return false;
+
+            // A2W only: every FC frame on this bus carries the heat pump address
+            // 02 7A, so anything else is another unit type or line noise.
+            if (buffer_[0] == HEADER_MAGIC_A1 &&
+                (buffer_[2] != HEADER_MAGIC_B || buffer_[3] != HEADER_MAGIC_C))
                 return false;
 
             if (payload_size() > PAYLOAD_SIZE)

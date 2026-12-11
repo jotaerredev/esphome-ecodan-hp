@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <cmath>
 #define IS_BIT_SET(value, bit) (((value) & (1U << (bit))) != 0)
 
 namespace esphome {
@@ -36,17 +37,27 @@ namespace ecodan
         float OutsideTemperature{NAN};
         float HpFeedTemperature{NAN};
         float HpReturnTemperature{NAN};
+
+        float HpDallasFeedTemperature{NAN};
+        float HpDallasReturnTemperature{NAN};
         float Z1FeedTemperature{NAN};
         float Z1ReturnTemperature{NAN};
         float Z2FeedTemperature{NAN};
         float Z2ReturnTemperature{NAN};
+        // Zone temperatures measured outside the heat pump: a DS18x20 probe mapped
+        // to a zone's feed / return role on the Misc tab. NAN while nothing is
+        // mapped; while set they win over the bus values above.
+        float Z1DallasFeedTemperature{NAN};
+        float Z1DallasReturnTemperature{NAN};
+        float Z2DallasFeedTemperature{NAN};
+        float Z2DallasReturnTemperature{NAN};
         float MixingTankTemperature{NAN};
         float HpRefrigerantLiquidTemperature;
         float HpRefrigerantCondensingTemperature;
         float DhwTemperature{NAN};
         float DhwSecondaryTemperature{NAN};
-        float BoilerFlowTemperature;
-        float BoilerReturnTemperature;
+        float BoilerFlowTemperature{NAN};
+        float BoilerReturnTemperature{NAN};
         uint8_t FlowRate {0};
         float DhwFlowTemperatureSetPoint{NAN};
         float RadiatorFlowTemperatureSetPoint;
@@ -56,8 +67,9 @@ namespace ecodan
         uint8_t PumpPWM;
         uint8_t PumpFeedback;
         
-        bool WaterPump2Active;
-        bool WaterPump3Active;
+        bool WaterPump2Active{false};
+        bool WaterPump3Active{false};
+        bool WaterPump4Active;
         bool ThreeWayValveActive;
         bool ThreeWayValve2Active;
         uint8_t MixingValveStatus;
@@ -175,7 +187,7 @@ namespace ecodan
         float EnergyConsumedIncreasing{0};
 
         // Service codes
-        uint16_t RcCompressorStarts;
+        uint32_t RcCompressorStarts;
         float RcDischargeTemp;
         float RcOuLiquidPipeTemp;
         float RcOuTwoPhasePipeTemp;
@@ -197,7 +209,7 @@ namespace ecodan
             return ControllerDateTime.tm_yday;
         }
 
-        const time_t timestamp() const {
+        time_t timestamp() const {
             if (ControllerDateTime.tm_year < 100)
                 return -1;
             struct tm dt = ControllerDateTime; 
@@ -210,14 +222,70 @@ namespace ecodan
             return IS_BIT_SET(DipSwitch2, 3);
         }
 
+        bool is_monobloc() const {
+            // SW1-7: ON = monobloc, OFF = split
+            return IS_BIT_SET(DipSwitch1, 6);
+        }
+
         bool has_mixing_tank() const {
             // SW2-6
             return IS_BIT_SET(DipSwitch2, 5);
         }
 
-        bool has_independent_zone_temps() const {
+        bool has_mixing_valve() const {
             //  SW2-7 is only valid active when SW3-6 is off
-            return has_mixing_tank() || (IS_BIT_SET(DipSwitch2, 6) && !IS_BIT_SET(DipSwitch3, 5));
+            return IS_BIT_SET(DipSwitch2, 6) && !IS_BIT_SET(DipSwitch3, 5);
+        }
+
+        bool has_independent_zone_temps() const {
+            return has_mixing_tank() || has_mixing_valve();
+        }
+
+        static float prefer_measured(float measured, float bus) {
+            return std::isnan(measured) ? bus : measured;
+        }
+
+        float z1_feed_temperature() const { return prefer_measured(Z1DallasFeedTemperature, Z1FeedTemperature); }
+        float z1_return_temperature() const { return prefer_measured(Z1DallasReturnTemperature, Z1ReturnTemperature); }
+        float z2_feed_temperature() const { return prefer_measured(Z2DallasFeedTemperature, Z2FeedTemperature); }
+        float z2_return_temperature() const { return prefer_measured(Z2DallasReturnTemperature, Z2ReturnTemperature); }
+
+        float primary_feed_temperature() const { return prefer_measured(HpDallasFeedTemperature, HpFeedTemperature); }
+        float primary_return_temperature() const { return prefer_measured(HpDallasReturnTemperature, HpReturnTemperature); }
+
+        float z1_feed_temperature_bus() const { return Z1FeedTemperature; }
+        float z2_feed_temperature_bus() const { return Z2FeedTemperature; }
+        float primary_feed_temperature_bus() const { return HpFeedTemperature; }
+        float z1_return_temperature_bus() const { return Z1ReturnTemperature; }
+        float z2_return_temperature_bus() const { return Z2ReturnTemperature; }
+        float primary_return_temperature_bus() const { return HpReturnTemperature; }
+
+        // Both ends or neither: a delta subtracts one sensor from the other, so a
+        // single mapped probe must not mix into the bus thermistor's reading.
+        bool has_dallas_hp_temps() const {
+            return !std::isnan(HpDallasFeedTemperature) && !std::isnan(HpDallasReturnTemperature);
+        }
+
+        float zone_feed_temperature(Zone zone) const {
+            return zone == Zone::ZONE_2 ? z2_feed_temperature() : z1_feed_temperature();
+        }
+
+        float zone_feed_temperature_bus(Zone zone) const {
+            return zone == Zone::ZONE_2 ? z2_feed_temperature_bus() : z1_feed_temperature_bus();
+        }
+
+        float zone_return_temperature_bus(Zone zone) const {
+            return zone == Zone::ZONE_2 ? z2_return_temperature_bus() : z1_return_temperature_bus();
+        }
+
+        float zone_return_temperature(Zone zone) const {
+            return zone == Zone::ZONE_2 ? z2_return_temperature() : z1_return_temperature();
+        }
+
+        bool has_dallas_zone_temps(Zone zone) const {
+            return zone == Zone::ZONE_2
+                ? (!std::isnan(Z2DallasFeedTemperature) || !std::isnan(Z2DallasReturnTemperature))
+                : (!std::isnan(Z1DallasFeedTemperature) || !std::isnan(Z1DallasReturnTemperature));
         }
 
         bool has_2zones() const {
@@ -229,9 +297,49 @@ namespace ecodan
             return false;
         }
 
+        bool is_ftc5_or_lower() const {
+            return Controller < 3;
+        }
+
+        float get_tank_temperature() const { 
+            if (is_ftc5_or_lower() || std::isnan(DhwSecondaryTemperature) || DhwSecondaryTemperature == 0.0f)
+                return DhwTemperature;
+            
+            // for package units, the secondary temp is the top tank temp
+            // For ftc6+ without secondary sensor the presence gate in response.cpp leaves NAN here
+            return DhwSecondaryTemperature;
+        }
+
+        float get_lower_tank_temperature() const {
+            if (is_ftc5_or_lower() || std::isnan(DhwSecondaryTemperature) || DhwSecondaryTemperature == 0.0f)
+                return NAN;
+            
+            return DhwTemperature;
+        }
+
+        //  FTC | mixing tank | mixing valve | THW10   | live zone feed  | step feed
+        //  ----+-------------+--------------+---------+-----------------+------------
+        //  5   | on          | on           | absent  | THW6 (1m from 1)| primary
+        //  7   | on          | off          | present | THW6 after tank | primary
+        //  6   | on          | off          | absent  | THW6 after tank | zone feed
+        //  6   | on          | on           | absent  | THW6, pump on   | zone feed
+
+        bool should_guard_primary_feed_temp() const {
+            if (has_mixing_tank()) {
+                // Mixing tank with THW10 and without mixing valve need to step limit on primary feed
+                if (!has_mixing_valve() && !std::isnan(MixingTankTemperature))
+                    return true;
+                // ftc5 and lower do not have mixing tank
+                if (is_ftc5_or_lower() && has_mixing_valve())
+                    return true;
+            }
+
+            return false;
+        }
+
         CONTROLLER_FLAG get_svc_flags() const
         {
-            CONTROLLER_FLAG flag;
+            CONTROLLER_FLAG flag{};
             if (ProhibitDhw)
                 flag |= CONTROLLER_FLAG::PROHIBIT_DHW;
             if (ProhibitHeatingZ1)
@@ -288,6 +396,56 @@ namespace ecodan
             return false;
         }
 
+        bool is_heating_active() const {
+            return Operation == esphome::ecodan::Status::OperationMode::HEAT_ON;
+        }
+
+        bool is_heating_active(Zone zone) const {
+
+            bool is_heating_mode = is_auto_adaptive_heating(zone) || is_heating(zone);
+            auto is_heating = is_heating_active();
+
+            if (!is_heating || !is_heating_mode)
+                return false;
+
+            if (has_2zones()) {
+                auto mz_status_active = zone == Zone::ZONE_1 ? 
+                    (MultiZoneStatus == 1 || MultiZoneStatus == 2) : (MultiZoneStatus == 1 || MultiZoneStatus == 3);
+
+                return mz_status_active || zone_pump_running(zone);
+            }
+
+            return true;
+        }
+
+        bool is_cooling_active() const {
+            return Operation == esphome::ecodan::Status::OperationMode::COOL_ON;
+        }
+
+        bool is_cooling_active(Zone zone) const {
+
+            bool is_cooling_mode = is_auto_adaptive_cooling(zone) || is_cooling(zone);
+            auto is_cooling = is_cooling_active();
+
+            if (!is_cooling || !is_cooling_mode)
+                return false;
+
+            if (has_2zones()) {
+                auto mz_status_active = zone == Zone::ZONE_1 ? 
+                    (MultiZoneStatus == 1 || MultiZoneStatus == 2) : (MultiZoneStatus == 1 || MultiZoneStatus == 3);
+
+                return mz_status_active || zone_pump_running(zone);
+            }
+
+            return true;
+        }
+
+        bool zone_pump_running(Zone zone) const {
+            if (!has_independent_zone_temps())
+                return false;
+            return zone == Zone::ZONE_1 ? WaterPump2Active : (has_2zones() && WaterPump3Active);
+        }
+
 /* polynomial fit for
 Temp C	specific heat (J/Kg. K)
 0.01	4.212
@@ -307,16 +465,19 @@ Temp C	specific heat (J/Kg. K)
         }
 
         void update_output_power_estimation(float specific_heat_constant_override = NAN) {
-            if (!std::isnan(HpFeedTemperature) && !std::isnan(HpReturnTemperature) && FlowRate > 0) {
-                float specific_heat_constant = std::isnan(specific_heat_constant_override) ? estimate_water_constant(HpFeedTemperature) : specific_heat_constant_override;
+            float feed = has_dallas_hp_temps() ? HpDallasFeedTemperature : HpFeedTemperature;
+            float ret = has_dallas_hp_temps() ? HpDallasReturnTemperature : HpReturnTemperature;
+
+            if (!std::isnan(feed) && !std::isnan(ret) && FlowRate > 0) {
+                float specific_heat_constant = std::isnan(specific_heat_constant_override) ? estimate_water_constant(feed) : specific_heat_constant_override;
 
                 float delta_t = 0.0f;
 
                 if (this->Operation == ecodan::Status::OperationMode::COOL_ON) {
-                    delta_t = HpReturnTemperature - HpFeedTemperature;
-                } 
+                    delta_t = ret - feed;
+                }
                 else {
-                    delta_t = HpFeedTemperature - HpReturnTemperature;
+                    delta_t = feed - ret;
                 }
 
                 if (delta_t < 0.0f)

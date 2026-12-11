@@ -56,7 +56,7 @@ substitutions:
   heatpump_number_z2_set_room_temperature: Zone 2 Raum-Sollwert
   heatpump_select_dhw_mode: TWW-Modus
   heatpump_select_operating_mode: Betriebsmodus
-  heatpump_switch_regular_dhw: Normales Warmwasser
+  heatpump_button_regular_dhw: Normales Warmwasser
   heatpump_switch_force_dhw: TWW erzwingen
   heatpump_switch_holiday: Urlaubsmodus
   heatpump_switch_power_mode: Wärmepumpe
@@ -112,6 +112,7 @@ substitutions:
   status_water_pump: Wasserpumpen-Status
   status_water_pump_2: Wasserpumpen-Status 2
   status_water_pump_3: Wasserpumpen-Status 3
+  status_water_pump_4: Wasserpumpen-Status 4
   sub_cool_temp: Unterkühlungstemperatur
   super_heat_temp: Ablass-Überhitzungstemperatur
   uptime: ESP Betriebszeit
@@ -131,10 +132,11 @@ substitutions:
   status_short_cycle_lockout: 'Kurzzyklus: Sperre'
   minimum_compressor_on_time: 'Kurzzyklus: Minimale Laufzeit'
   lockout_duration: 'Kurzzyklus: Sperrdauer (min)'
+  lockout_strategy: 'Kurzzyklus: Sperrstrategie'
+  lockout_strategy_option_server_control: 'Serversteuerung'
+  lockout_strategy_option_flow_control: 'Durchflusssteuerung'
   short_cycle_mitigation_button: 'Kurzzyklus: Sperre abbrechen'
   predictive_short_cycle_control_enabled: 'Kurzzyklus: Vorausschauende Verhinderung'
-  predictive_short_cycle_high_delta_time_window: 'Kurzzyklus: Hohe Delta-Dauer'
-  predictive_short_cycle_high_delta_threshold: 'Kurzzyklus: Hohe Delta-Schwelle'
   status_predictive_boost_active: 'Kurzzyklus: Vorausschauender Boost Aktiv'
   auto_adaptive_control_enabled: 'Auto-Adaptiv: Steuerung'
   maximum_heating_flow_temp: 'Auto-Adaptiv: Max. Vorlauftemperatur Heizen'
@@ -164,30 +166,20 @@ substitutions:
   pump_feedback_status: 'Status Pumpen-Feedback'
   master_thermostat: 'Master-Raumsensor'
 
-  solver_kwh_meter_feedback_source: Energy Meter Source
-  solver_kwh_meter_option_internal: Internal Energy Meter
-  solver_kwh_meter_feedback: kWh meter feedback
 
-  solver_dhw_mode: Solver Warmwassermodus
-  solver_dhw_mode_option_regular: Normal
-  solver_dhw_mode_option_forced: Erzwungen
 
   asgard_vt_temp_sensor_source: 'Quelle Virtuelles Thermostat'
 
-  sw_use_solver: "Dynamischen Kosten-Solver aktivieren"
-  bin_solver_connected: "Solver Online-Status"
-  num_raw_heat_produced: "Rohwert Erzeugte Wärme (kWh)"
-  num_raw_elec_consumed: "Rohwert Stromverbrauch (kWh)"
-  num_raw_runtime_hours: "Rohwert Laufzeit (Stunden)"
-  num_raw_avg_outside_temp: "Rohwert Durchschn. Außentemp. (°C)"
-  num_raw_avg_room_temp: "Rohwert Durchschn. Raumtemp. (°C)"
-  num_raw_delta_room_temp: "Rohwert Delta Raumtemp. (°C)"
-  num_battery_soc_kwh: "Batterie-Ladezustand (kWh)"
-  num_battery_max_discharge_kw: "Max. Batterieentladung (kW)"
-  num_raw_hl_tm_product: "Rohes HL×TM-Produkt"
-  num_raw_solar_factor: "Passiver Solargewinnfaktor"
+  solver_kwh_meter_feedback: kWh meter feedback
+  solver_kwh_meter_option_internal: Internal Energy Meter
+  solver_kwh_meter_feedback_source: Energy Meter Source
 
-  num_raw_cool_produced: "Erzeugte Kälte (Rohdaten)"
-  num_raw_cool_elec_consumed: "Stromverbrauch Kühlen (Rohdaten)"
-  num_raw_cool_runtime_hours: "Laufzeit Kühlen (Rohdaten)"
-  num_raw_cool_avg_outside_temp: "Mittl. Außentemp. Kühlen (Rohdaten)"
+
+  # oil return boost
+  oil_return_enabled: "Ölrückführung: Boost aktiv"
+  oil_return_low_freq: "Ölrückführung: Schwelle niedrige Drehzahl"
+  oil_return_low_hours: "Ölrückführung: Stunden niedrige Drehzahl"
+  oil_return_duration_min: "Ölrückführung: Boost-Dauer"
+  oil_return_flow_delta_k: "Ölrückführung: Durchfluss-Anhebung"
+  oil_return_low_speed_hours: "Ölrückführung: Std. niedrige Drehzahl ges."
+  status_oil_return_active: "Ölrückführung: Boost aktiv"

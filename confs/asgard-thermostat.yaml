@@ -60,7 +60,11 @@ sensor:
       // Index 2: MRC/RCx
       if (idx == 2) {
         auto& status = id(ecodan_instance).get_status();
-        return "${zone_identifier}" == "z1" ? status.Zone1RoomTemperature : status.Zone2RoomTemperature;
+        return strcmp("${zone_identifier}", "z1") == 0 ? status.Zone1RoomTemperature : status.Zone2RoomTemperature;
+      }
+
+      if (idx == 3) {
+        return id(odin_forwarder).inherited_room_temp(strcmp("${zone_identifier}", "z1") == 0 ? 0 : 1);
       }
       return NAN;
 
@@ -74,6 +78,7 @@ select:
       - "Virtual Thermostat Input ${zone_identifier}" 
       - "DS18x20 ${zone_identifier}"
       - "MRC or RCx"
+      - "ODIN"
     initial_option: "Virtual Thermostat Input ${zone_identifier}" 
     set_action:
       then:
@@ -150,6 +155,12 @@ climate:
             lambda: 'return !id(sw_odin_override_${zone_identifier}).state;'
           then:
             - switch.turn_off: asgard_relay_${zone_identifier}
+    off_mode:
+      - if:
+          condition:
+            switch.is_on: sw_odin_override_${zone_identifier}
+          then:
+            - switch.turn_off: sw_odin_override_${zone_identifier}
 
     # disabled min runtimes, too many questions
     min_heating_run_time: 0s

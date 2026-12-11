@@ -15,15 +15,20 @@
 #include "esphome/components/text_sensor/text_sensor.h"
 #include "esphome/components/binary_sensor/binary_sensor.h"
 #include "esphome/components/select/select.h"
-#include "esphome/components/thermostat/thermostat_climate.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h" 
 #include "freertos/semphr.h"
 
+#if defined(USE_MDNS) && defined(USE_ESP32)
+#include <cstring>
+#include <mdns.h>
+#endif
+
 #include "proto.h"
 #include "status.h"
+#include "cache.h"
 
 namespace esphome {
 namespace ecodan 
@@ -93,6 +98,16 @@ namespace ecodan
         void set_polling_interval(uint32_t ms) { this->set_update_interval(ms); }
         void set_uart_parent(uart::UARTComponent *uart) { this->uart_ = uart; }
         void set_proxy_uart(uart::UARTComponent *uart) { this->proxy_uart_ = uart; }
+        void set_dallas_zone_feed_temperature(esphome::ecodan::Zone zone, float value) {
+            if (zone == esphome::ecodan::Zone::ZONE_2) status.Z2DallasFeedTemperature = value;
+            else status.Z1DallasFeedTemperature = value;
+        }
+        void set_dallas_zone_return_temperature(esphome::ecodan::Zone zone, float value) {
+            if (zone == esphome::ecodan::Zone::ZONE_2) status.Z2DallasReturnTemperature = value;
+            else status.Z1DallasReturnTemperature = value;
+        }
+        void set_dallas_hp_feed_temperature(float value) { status.HpDallasFeedTemperature = value; }
+        void set_dallas_hp_return_temperature(float value) { status.HpDallasReturnTemperature = value; }
         const Status& get_status() const { return status; }
         std::optional<CONTROLLER_FLAG> get_svc_state_before_lockout() { return serverControlFlagBeforeLockout; }
 
@@ -135,10 +150,22 @@ namespace ecodan
         std::queue<QueuedCommand> cmdQueue;
 
         std::atomic<std::chrono::steady_clock::time_point> last_proxy_activity_;
+
+        static constexpr uint32_t PENDING_TIMEOUT_MS = 1000;
+        std::atomic<uint8_t> pending_res_type_{0};
+        std::atomic<uint8_t> pending_payload_type_{0};
+        std::atomic<uint32_t> pending_sent_ms_{0};
+        ResponseCache response_cache_;
+        // Our WP session is always (re)established by handle_loop; the slave
+        // connecting to us needs no separate trigger.
+        std::atomic<bool> last_session_cmd_connect_{false};
         TaskHandle_t serial_io_task_handle_ = nullptr;
+        std::atomic<bool> io_pause_{false};
+        std::atomic<bool> io_paused_ack_{false};
         QueueHandle_t rx_message_queue_ = nullptr;
         SemaphoreHandle_t uart_tx_mutex_ = nullptr;
 
+        void on_shutdown() override;
         bool serial_tx(Message& msg);
         
         bool disconnect();
@@ -148,6 +175,10 @@ namespace ecodan
 
             connected = false;
             initialCount = 0;
+            // Commands queued for the closed session are dead weight: their
+            // acks can never arrive, so drop them instead of burning retries.
+            while (!cmdQueue.empty())
+                cmdQueue.pop();
             disconnect();
         };
         bool initialCmdCompleted() { return initialCount == 3; };
@@ -164,6 +195,10 @@ namespace ecodan
 
         void proxy_ping();
         bool proxy_available();
+        void mark_request_pending(Message& msg);
+        void clear_request_pending();
+        bool request_in_flight();
+        bool shadow_connected();
         void serial_io_task();
         void process_serial_byte(uint8_t byte, Message& buffer, bool is_proxy_message);
         
@@ -201,42 +236,8 @@ namespace ecodan
         void validate_target_temperature();
         void get_current_limits(float &min_limit, float &max_limit);
         std::chrono::time_point<std::chrono::steady_clock> last_update;
-    };    
-
-    class EcodanVirtualThermostat : public thermostat::ThermostatClimate {
-    public:
-        void control(const climate::ClimateCall &call) override {
-
-            if (call.get_target_temperature().has_value()) {
-                this->target_temperature = *call.get_target_temperature();
-            }
-            if (!std::isnan(this->target_temperature)) {
-                this->target_temperature_low = this->target_temperature;
-                this->target_temperature_high = this->target_temperature;
-            }
-            thermostat::ThermostatClimate::control(call);  
-        };
-
-        climate::ClimateTraits traits() override {
-            auto traits = thermostat::ThermostatClimate::traits();
-            traits.clear_feature_flags(climate::CLIMATE_SUPPORTS_TWO_POINT_TARGET_TEMPERATURE);
-            traits.add_feature_flags(climate::CLIMATE_SUPPORTS_ACTION);
-            traits.add_feature_flags(climate::CLIMATE_SUPPORTS_CURRENT_TEMPERATURE);
-
-            traits.set_supported_modes({
-                climate::CLIMATE_MODE_OFF,
-                climate::CLIMATE_MODE_HEAT,
-                climate::CLIMATE_MODE_COOL
-            });
-
-            traits.set_visual_min_temperature(8);
-            traits.set_visual_max_temperature(28);
-            traits.set_visual_target_temperature_step(0.1);
-            traits.set_visual_current_temperature_step(0.1);
-
-            return traits;
-        }
     };
+
 
 } // namespace ecodan
 } // namespace esphome
